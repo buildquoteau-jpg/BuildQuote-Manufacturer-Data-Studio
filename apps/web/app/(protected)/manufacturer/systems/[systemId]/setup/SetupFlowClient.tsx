@@ -586,19 +586,34 @@ export function SetupFlowClient({
               {name || 'this system'}. Once complete, you&apos;ll be prompted to verify all extracted
               information in Verify systems.
             </p>
-            <button
-              type="button"
-              onClick={() => startExtraction(false)}
-              disabled={!canExtract}
-              style={{
-                fontSize: '0.88rem', fontWeight: 700, color: '#fff',
-                background: canExtract ? '#185D7A' : '#94a3b8',
-                border: 'none', borderRadius: 8, padding: '10px 22px',
-                cursor: canExtract ? 'pointer' : 'default',
-              }}
-            >
-              {extraction === 'starting' ? 'Starting…' : extraction === 'running' ? 'Working…' : 'Create System Card'}
-            </button>
+            <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                type="button"
+                onClick={() => startExtraction(false)}
+                disabled={!canExtract}
+                style={{
+                  fontSize: '0.88rem', fontWeight: 700, color: '#fff',
+                  background: canExtract ? '#185D7A' : '#94a3b8',
+                  border: 'none', borderRadius: 8, padding: '10px 22px',
+                  cursor: canExtract ? 'pointer' : 'default',
+                }}
+              >
+                {extraction === 'starting' ? 'Starting…' : extraction === 'running' ? 'Working…' : 'Create System Card'}
+              </button>
+              <button
+                type="button"
+                onClick={() => startExtraction(true)}
+                disabled={!canExtract}
+                title="Re-scans PDFs with Vision table transcription and refreshes unverified AI fields, profiles, components & assertions. Keeps approved/edited fields, photos, and colour swatches safe."
+                style={{
+                  fontSize: '0.82rem', fontWeight: 700, color: '#185D7A',
+                  background: '#f0f9ff', border: '1px solid rgba(24,93,122,0.35)',
+                  borderRadius: 8, padding: '10px 16px', cursor: canExtract ? 'pointer' : 'default',
+                }}
+              >
+                Clean re-extract (Vision + refresh unverified)
+              </button>
+            </div>
           </>
         )}
 
