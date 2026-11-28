@@ -260,26 +260,54 @@ function groupByStatus(
 // Table: data_studio_manufacturers
 // ============================================================
 
+const EPHEMERAL_R2_RE = /r2\.cloudflarestorage\.com|X-Amz-Signature=/i
+
 export async function getManufacturerInfo(
   manufacturerId: string,
 ): Promise<ManufacturerInfoResult> {
   const c = makeClient()
   if (!c.ok) return { ok: false, error: c.error }
 
-  const { data, error } = await c.supabase
+  type MfrRow = {
+    id: string; name: string; slug: string; status: string
+    description: string | null; website_url: string | null
+    hero_image_url: string | null
+    hero_image_asset_id?: string | null
+    hero_wide_image_asset_id?: string | null
+    logo_url?: string | null
+    logo_asset_id?: string | null
+  }
+
+  let { data, error } = await c.supabase
     .from('data_studio_manufacturers')
-    .select('id, name, slug, status, description, website_url, hero_image_url')
+    .select('id, name, slug, status, description, website_url, hero_image_url, hero_image_asset_id, hero_wide_image_asset_id, logo_url, logo_asset_id')
     .eq('id', manufacturerId)
     .single()
+
+  // Pre-046 fallback if *_asset_id columns don't exist yet
+  if (error && (error.code === '42703' || /_asset_id/.test(error.message ?? ''))) {
+    const fallback = await c.supabase
+      .from('data_studio_manufacturers')
+      .select('id, name, slug, status, description, website_url, hero_image_url, logo_url')
+      .eq('id', manufacturerId)
+      .single()
+    data = fallback.data as typeof data
+    error = fallback.error
+  }
 
   if (error || !data) {
     return { ok: false, error: error?.message ?? 'Manufacturer not found.' }
   }
 
-  const m = data as {
-    id: string; name: string; slug: string; status: string
-    description: string | null; website_url: string | null; hero_image_url: string | null
-  }
+  const m = data as unknown as MfrRow
+  // Prefer durable /api/assets/<id> over raw hero_image_url (which may hold an
+  // expired 1-hour presigned R2 URL from original upload).
+  const durableHero =
+    (m.hero_image_asset_id ? `/api/assets/${m.hero_image_asset_id}` : null) ??
+    (m.hero_wide_image_asset_id ? `/api/assets/${m.hero_wide_image_asset_id}` : null) ??
+    (m.hero_image_url && !EPHEMERAL_R2_RE.test(m.hero_image_url) ? m.hero_image_url : null) ??
+    (m.logo_asset_id ? `/api/assets/${m.logo_asset_id}` : null) ??
+    (m.logo_url && !EPHEMERAL_R2_RE.test(m.logo_url) ? m.logo_url : null)
 
   return {
     ok: true,
@@ -290,7 +318,7 @@ export async function getManufacturerInfo(
       status: m.status,
       description: m.description,
       websiteUrl: m.website_url,
-      heroImageUrl: m.hero_image_url,
+      heroImageUrl: durableHero,
     },
   }
 }
