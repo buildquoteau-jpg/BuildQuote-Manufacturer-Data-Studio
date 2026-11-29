@@ -6,7 +6,7 @@
 // components.role isn't selected there) — flat list for now, a small,
 // separate follow-up once that query is extended.
 
-import { useEffect, useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition, type ClipboardEvent } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   addMissingComponent,
@@ -34,6 +34,8 @@ export function ComponentsSection({
   const [pullUrl, setPullUrl] = useState(websiteUrl ?? '')
   const [pulling, setPulling] = useState(false)
   const [pullMsg, setPullMsg] = useState<string | null>(null)
+  const [extractingShot, setExtractingShot] = useState(false)
+  const shotInputRef = useRef<HTMLInputElement>(null)
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState({ name: '', sku: '' })
   const [linking, setLinking] = useState(false)
@@ -53,17 +55,62 @@ export function ComponentsSection({
       })
       const data = await res.json()
       if (!res.ok) { setError(data.error ?? 'Could not pull component pics.'); return }
-      const total = (data.componentPicsAdded ?? 0) + (data.profilePicsAdded ?? 0)
+      const total = (data.componentPicsAdded ?? 0) + (data.profilePicsAdded ?? 0) + (data.componentSkusAdded ?? 0)
       setPullMsg(
         total > 0
-          ? `Matched ${data.componentPicsAdded ?? 0} component pic${data.componentPicsAdded === 1 ? '' : 's'}${data.profilePicsAdded ? ` & ${data.profilePicsAdded} profile pic${data.profilePicsAdded === 1 ? '' : 's'}` : ''}.`
-          : 'No matching accessory photos were found on that page — click + Pic on any row to upload directly.',
+          ? `Matched ${data.componentPicsAdded ?? 0} component pic${data.componentPicsAdded === 1 ? '' : 's'}${data.componentSkusAdded ? `, ${data.componentSkusAdded} SKU${data.componentSkusAdded === 1 ? '' : 's'}` : ''}${data.profilePicsAdded ? ` & ${data.profilePicsAdded} profile pic${data.profilePicsAdded === 1 ? '' : 's'}` : ''}.`
+          : 'No matching accessory photos were found on that page — drag photos straight onto + Pic or use Import SKUs from screenshot.',
       )
       if (total > 0) router.refresh()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
       setPulling(false)
+    }
+  }
+
+  async function importFromScreenshot(file: File) {
+    setExtractingShot(true)
+    setError(null)
+    setPullMsg(null)
+    try {
+      const fd = new FormData()
+      fd.append('manufacturerId', manufacturerId)
+      fd.append('image', file)
+      const res = await fetch(`/api/manufacturer/systems/${systemId}/extract-components-from-image`, {
+        method: 'POST',
+        body: fd,
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        setError(data.error ?? 'Could not extract accessories from screenshot.')
+        return
+      }
+      const added = data.added ?? 0
+      const updated = data.updated ?? 0
+      setPullMsg(
+        added + updated > 0
+          ? `Extracted from screenshot: ${added} new item${added === 1 ? '' : 's'} added, ${updated} existing SKU${updated === 1 ? '' : 's'} updated.`
+          : `Read ${data.totalExtracted ?? 0} item(s) — all already up to date.`,
+      )
+      if (added + updated > 0) router.refresh()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setExtractingShot(false)
+    }
+  }
+
+  function handleSectionPaste(e: ClipboardEvent<HTMLDivElement>) {
+    // Only intercept image pastes when not inside a text input (InlineItemImagePicker handles its own)
+    const tag = (e.target as HTMLElement | null)?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    const imgItem = Array.from(e.clipboardData?.items ?? []).find((it) => it.type.startsWith('image/'))
+    if (!imgItem) return
+    const f = imgItem.getAsFile()
+    if (f) {
+      e.preventDefault()
+      void importFromScreenshot(f)
     }
   }
 
@@ -125,36 +172,62 @@ export function ComponentsSection({
   }
 
   return (
-    <div>
-      {components.length > 0 && (
-        <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.6rem', flexWrap: 'wrap', alignItems: 'center' }}>
-          <input
-            type="url"
-            value={pullUrl}
-            onChange={(e) => setPullUrl(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); pullPicsFromPage() } }}
-            placeholder="Product or accessories page URL to pull pics…"
-            disabled={pulling}
-            style={{ flex: 1, minWidth: 200, padding: '0.32rem 0.5rem', border: '1px solid var(--ds-border, #d1d5db)', borderRadius: 6, fontSize: '0.8rem' }}
-          />
-          <button
-            type="button"
-            onClick={pullPicsFromPage}
-            disabled={pulling || !pullUrl.trim()}
-            style={{
-              fontSize: '0.76rem', fontWeight: 700, color: '#185D7A',
-              background: 'rgba(24,93,122,0.08)', border: '1px solid rgba(24,93,122,0.35)',
-              borderRadius: 6, padding: '0.32rem 0.65rem', cursor: pulling || !pullUrl.trim() ? 'default' : 'pointer',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {pulling ? 'Pulling pics…' : '⚡ Pull pics from page'}
-          </button>
-        </div>
-      )}
+    <div onPaste={handleSectionPaste}>
+      <input
+        ref={shotInputRef}
+        type="file"
+        accept=".png,.jpg,.jpeg,.webp,.gif"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0]
+          if (f) void importFromScreenshot(f)
+          e.target.value = ''
+        }}
+      />
+      <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+        <input
+          type="url"
+          value={pullUrl}
+          onChange={(e) => setPullUrl(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); pullPicsFromPage() } }}
+          placeholder="Product or accessories page URL…"
+          disabled={pulling}
+          style={{ flex: 1, minWidth: 160, padding: '0.32rem 0.5rem', border: '1px solid var(--ds-border, #d1d5db)', borderRadius: 6, fontSize: '0.8rem' }}
+        />
+        <button
+          type="button"
+          onClick={pullPicsFromPage}
+          disabled={pulling || !pullUrl.trim()}
+          style={{
+            fontSize: '0.75rem', fontWeight: 700, color: '#185D7A',
+            background: 'rgba(24,93,122,0.08)', border: '1px solid rgba(24,93,122,0.35)',
+            borderRadius: 6, padding: '0.32rem 0.6rem', cursor: pulling || !pullUrl.trim() ? 'default' : 'pointer',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {pulling ? 'Pulling…' : '⚡ Pull pics'}
+        </button>
+        <button
+          type="button"
+          onClick={() => shotInputRef.current?.click()}
+          disabled={extractingShot}
+          title="Upload a screenshot of the brand's Accessories modal, webpage, or PDF table to extract all accessory names, SKUs, and pack sizes via AI Vision"
+          style={{
+            fontSize: '0.75rem', fontWeight: 700, color: '#fff',
+            background: extractingShot ? '#94a3b8' : '#185D7A', border: 'none',
+            borderRadius: 6, padding: '0.34rem 0.65rem', cursor: extractingShot ? 'default' : 'pointer',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {extractingShot ? 'Reading screenshot…' : '📷 Import SKUs from screenshot'}
+        </button>
+      </div>
+      <div style={{ fontSize: '0.7rem', color: 'var(--ds-text-muted, #64748b)', marginBottom: '0.5rem', lineHeight: 1.4 }}>
+        Tip: upload a screenshot of an Accessories page to pull all SKUs at once, and <strong>drag photos from another tab</strong> (or right-click → Copy image → <strong>Ctrl+V</strong>) onto any <strong>+ Pic</strong> box.
+      </div>
       {pullMsg && <div style={{ fontSize: '0.76rem', color: '#16a34a', marginBottom: '0.5rem', fontWeight: 600 }}>{pullMsg}</div>}
       {components.map((c) => (
-        <div key={c.id} style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', padding: '0.55rem 0', borderBottom: '1px solid var(--ds-border, #e5e7eb)' }}>
+        <div key={c.id} style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', padding: '0.55rem 0', borderBottom: '1px solid var(--ds-border, #e5e7eb)' }}>
           <InlineItemImagePicker
             manufacturerId={manufacturerId}
             systemId={systemId}
@@ -163,11 +236,11 @@ export function ComponentsSection({
             onSave={(url) => saveImage(c.id, url)}
           />
           <input defaultValue={c.name} onBlur={(e) => rename(c.id, 'name', e.target.value)}
-            style={{ flex: 2, padding: '0.32rem 0.5rem', border: '1px solid var(--ds-border, #d1d5db)', borderRadius: 6, fontSize: '0.84rem' }} />
+            style={{ flex: 2, minWidth: 0, padding: '0.32rem 0.5rem', border: '1px solid var(--ds-border, #d1d5db)', borderRadius: 6, fontSize: '0.82rem' }} />
           <input defaultValue={c.sku ?? ''} placeholder="SKU" onBlur={(e) => rename(c.id, 'sku', e.target.value)}
-            style={{ flex: 1, padding: '0.32rem 0.5rem', border: '1px solid var(--ds-border, #d1d5db)', borderRadius: 6, fontSize: '0.84rem' }} />
+            style={{ flex: 1, minWidth: 72, maxWidth: 110, padding: '0.32rem 0.5rem', border: '1px solid var(--ds-border, #d1d5db)', borderRadius: 6, fontSize: '0.82rem' }} />
           <button type="button" onClick={() => remove(c.id)} disabled={pending}
-            style={{ fontSize: '0.74rem', color: '#b91c1c', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+            style={{ fontSize: '0.74rem', color: '#b91c1c', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, padding: '0 2px' }}>
             Remove
           </button>
         </div>

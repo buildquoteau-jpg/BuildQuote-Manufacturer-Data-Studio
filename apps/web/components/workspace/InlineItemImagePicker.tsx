@@ -4,7 +4,7 @@
 // Lets manufacturers upload a photo straight to R2 (no trip to Assets) OR paste an image URL,
 // saving a durable URL onto staged_system_profiles.image_url or staged_components.image_url.
 
-import { useRef, useState } from 'react'
+import { useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import {
   requestAssetUploadUrl,
   processAndRecordAssetUpload,
@@ -32,6 +32,7 @@ export function InlineItemImagePicker({
   const [open, setOpen] = useState(false)
   const [urlInput, setUrlInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [dragOver, setDragOver] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
   async function handleFile(file: File) {
@@ -83,8 +84,8 @@ export function InlineItemImagePicker({
     }
   }
 
-  function applyUrl() {
-    const trimmed = urlInput.trim()
+  function applyUrl(raw?: string) {
+    const trimmed = (raw ?? urlInput).trim()
     if (!/^https?:\/\//i.test(trimmed)) {
       setErr('Enter a valid http(s) image URL.')
       return
@@ -95,8 +96,62 @@ export function InlineItemImagePicker({
     setOpen(false)
   }
 
+  function extractDroppedImageUrl(dt: DataTransfer): string | null {
+    const html = dt.getData('text/html')
+    if (html) {
+      const m = html.match(/<img[^>]+src=["']([^"']+)["']/i)
+      if (m?.[1] && /^https?:\/\//i.test(m[1])) return m[1].replace(/&amp;/g, '&')
+    }
+    const uri = dt.getData('text/uri-list') || dt.getData('text/plain')
+    if (uri) {
+      const first = uri.split(/\r?\n/).find((l) => /^https?:\/\//i.test(l.trim()))?.trim()
+      if (first) return first
+    }
+    return null
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault()
+    e.stopPropagation()
+    setDragOver(false)
+    if (busy) return
+    const droppedFile = e.dataTransfer.files?.[0]
+    if (droppedFile) {
+      void handleFile(droppedFile)
+      return
+    }
+    const droppedUrl = extractDroppedImageUrl(e.dataTransfer)
+    if (droppedUrl) {
+      applyUrl(droppedUrl)
+    } else {
+      setErr('Drop an image file or drag a photo from another tab.')
+    }
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLDivElement>) {
+    if (busy) return
+    const items = Array.from(e.clipboardData?.items ?? [])
+    const imgItem = items.find((it) => it.type.startsWith('image/'))
+    if (imgItem) {
+      e.preventDefault()
+      const f = imgItem.getAsFile()
+      if (f) void handleFile(f)
+      return
+    }
+    const text = e.clipboardData?.getData('text/plain')?.trim() || ''
+    if (/^https?:\/\/.+\.(png|jpe?g|webp|gif|avif)(\?|$)/i.test(text) || /^https?:\/\/images\.ctfassets\.net\//i.test(text)) {
+      e.preventDefault()
+      applyUrl(text)
+    }
+  }
+
   return (
-    <div style={{ position: 'relative', flexShrink: 0 }}>
+    <div
+      style={{ position: 'relative', flexShrink: 0 }}
+      onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={handleDrop}
+    >
       <input
         ref={fileRef}
         type="file"
@@ -110,15 +165,19 @@ export function InlineItemImagePicker({
       />
       <button
         type="button"
-        title={value ? 'Change photo' : 'Add photo'}
+        title={value ? 'Change photo (or drag & drop a photo here)' : 'Add photo (click, or drag & drop a photo from another tab)'}
         onClick={() => setOpen((v) => !v)}
         disabled={busy}
         style={{
           width: 42,
           height: 42,
           borderRadius: 6,
-          border: value ? '1px solid var(--ds-border, #d1d5db)' : '1.5px dashed var(--ds-border, #cbd5e1)',
-          background: value ? '#f8fafc' : 'transparent',
+          border: dragOver
+            ? '2px solid #185D7A'
+            : value
+              ? '1px solid var(--ds-border, #d1d5db)'
+              : '1.5px dashed var(--ds-border, #cbd5e1)',
+          background: dragOver ? '#e0f2fe' : value ? '#f8fafc' : 'transparent',
           padding: 0,
           overflow: 'hidden',
           cursor: 'pointer',
@@ -138,12 +197,13 @@ export function InlineItemImagePicker({
 
       {open && (
         <div
+          onPaste={handlePaste}
           style={{
             position: 'absolute',
             top: 46,
             left: 0,
             zIndex: 40,
-            width: 240,
+            width: 260,
             padding: '0.6rem',
             borderRadius: 8,
             border: '1px solid var(--ds-border, #cbd5e1)',
@@ -178,11 +238,12 @@ export function InlineItemImagePicker({
           </div>
           <div style={{ display: 'flex', gap: '0.3rem' }}>
             <input
-              type="url"
+              type="text"
+              autoFocus
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyUrl() } }}
-              placeholder="Or paste image URL…"
+              placeholder="Ctrl+V copied image or URL…"
               style={{
                 flex: 1, minWidth: 0, padding: '0.3rem 0.45rem', fontSize: '0.74rem',
                 border: '1px solid #d1d5db', borderRadius: 5,
@@ -190,7 +251,7 @@ export function InlineItemImagePicker({
             />
             <button
               type="button"
-              onClick={applyUrl}
+              onClick={() => applyUrl()}
               disabled={!urlInput.trim()}
               style={{
                 fontSize: '0.72rem', fontWeight: 700, padding: '0.3rem 0.5rem',
@@ -199,6 +260,9 @@ export function InlineItemImagePicker({
             >
               Use
             </button>
+          </div>
+          <div style={{ fontSize: '0.67rem', color: '#64748b', marginTop: '0.35rem', lineHeight: 1.35 }}>
+            Tip: right-click any photo → Copy image → <strong>Ctrl+V</strong> here, or drag a photo from another tab onto <strong>+ Pic</strong>.
           </div>
           {err && <div style={{ fontSize: '0.7rem', color: '#dc2626', marginTop: '0.35rem' }}>{err}</div>}
           <button

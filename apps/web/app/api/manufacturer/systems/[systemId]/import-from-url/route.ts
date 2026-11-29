@@ -624,10 +624,10 @@ function extractPageAssets(html: string, baseUrl: URL, systemName: string): {
   }
 }
 
-function matchBestItemImage(
+function matchBestItem(
   target: { sku?: string | null; name?: string | null; dimensions?: string | null; width_mm?: number | null },
   candidates: ExtractedItemImage[],
-): string | null {
+): ExtractedItemImage | null {
   if (candidates.length === 0) return null
   const targetSku = (target.sku || '').trim().toLowerCase()
   const targetText = `${target.name || ''} ${target.dimensions || ''} ${target.width_mm || ''}`.toLowerCase()
@@ -635,7 +635,7 @@ function matchBestItemImage(
   // 1) Exact SKU / product code match always wins
   if (targetSku) {
     const exact = candidates.find((c) => c.sku && c.sku.toLowerCase() === targetSku)
-    if (exact) return exact.imageUrl
+    if (exact) return exact
   }
 
   // 2) Edge profile / dimension / token match
@@ -649,7 +649,7 @@ function matchBestItemImage(
   const hasSquare = /\bsquare\b|\bsolid\b|\bedge\b/i.test(targetText) && !hasGrooved
   const hasFascia = /\bfascia\b|\btrim\b/i.test(targetText)
 
-  let bestUrl: string | null = null
+  let bestItem: ExtractedItemImage | null = null
   let bestScore = 0
 
   for (const c of candidates) {
@@ -673,11 +673,18 @@ function matchBestItemImage(
     }
     if (score > bestScore) {
       bestScore = score
-      bestUrl = c.imageUrl
+      bestItem = c
     }
   }
 
-  return bestScore >= 6 ? bestUrl : null
+  return bestScore >= 6 ? bestItem : null
+}
+
+function matchBestItemImage(
+  target: { sku?: string | null; name?: string | null; dimensions?: string | null; width_mm?: number | null },
+  candidates: ExtractedItemImage[],
+): string | null {
+  return matchBestItem(target, candidates)?.imageUrl ?? null
 }
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ systemId: string }> }) {
@@ -1181,9 +1188,10 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ sys
     }
   }
 
-  // ── 4) Match profile & component thumbnails (full or item_images) ──────────
+  // ── 4) Match profile & component thumbnails + backfill SKUs (full or item_images) ──
   let profilePicsAdded = 0
   let componentPicsAdded = 0
+  let componentSkusAdded = 0
 
   if ((mode === 'full' || mode === 'item_images') && extracted.itemImages.length > 0) {
     const { data: profRows } = await supabase
@@ -1228,14 +1236,20 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ sys
       const comp = Array.isArray(row.staged_components) ? row.staged_components[0] : row.staged_components
       if (!comp || seenCompIds.has(comp.id)) continue
       seenCompIds.add(comp.id)
-      if (comp.image_url && !replacePhotos) continue
-      const matched = matchBestItemImage({ sku: comp.sku, name: comp.name }, extracted.itemImages)
-      if (matched) {
+      const matched = matchBestItem({ sku: comp.sku, name: comp.name }, extracted.itemImages)
+      if (!matched) continue
+      const patch: Record<string, unknown> = {}
+      if ((!comp.image_url || replacePhotos) && matched.imageUrl) patch.image_url = matched.imageUrl
+      if (!comp.sku && matched.sku) patch.sku = matched.sku
+      if (Object.keys(patch).length > 0) {
         const { error: ce } = await supabase
           .from('staged_components')
-          .update({ image_url: matched })
+          .update(patch)
           .eq('id', comp.id)
-        if (!ce) componentPicsAdded += 1
+        if (!ce) {
+          if (patch.image_url) componentPicsAdded += 1
+          if (patch.sku) componentSkusAdded += 1
+        }
       }
     }
   }
@@ -1250,6 +1264,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ sys
     swatches: addedSwatches,
     profilePicsAdded,
     componentPicsAdded,
+    componentSkusAdded,
     linksAdded,
     pdfsQueued: addedPdfs.length,
     pdfs: addedPdfs,
