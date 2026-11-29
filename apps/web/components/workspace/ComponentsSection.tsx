@@ -6,7 +6,7 @@
 // components.role isn't selected there) — flat list for now, a small,
 // separate follow-up once that query is extended.
 
-import { useEffect, useRef, useState, useTransition, type ClipboardEvent } from 'react'
+import { useEffect, useRef, useState, useTransition, type ClipboardEvent, type DragEvent } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   addMissingComponent,
@@ -35,6 +35,7 @@ export function ComponentsSection({
   const [pulling, setPulling] = useState(false)
   const [pullMsg, setPullMsg] = useState<string | null>(null)
   const [extractingShot, setExtractingShot] = useState(false)
+  const [shotDragOver, setShotDragOver] = useState(false)
   const shotInputRef = useRef<HTMLInputElement>(null)
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState({ name: '', sku: '' })
@@ -112,6 +113,32 @@ export function ComponentsSection({
       e.preventDefault()
       void importFromScreenshot(f)
     }
+  }
+
+  function handleShotDragOver(e: DragEvent<HTMLButtonElement>) {
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = 'copy'
+    if (!shotDragOver) setShotDragOver(true)
+  }
+
+  function handleShotDragLeave(e: DragEvent<HTMLButtonElement>) {
+    e.preventDefault()
+    e.stopPropagation()
+    setShotDragOver(false)
+  }
+
+  function handleShotDrop(e: DragEvent<HTMLButtonElement>) {
+    e.preventDefault()
+    e.stopPropagation()
+    setShotDragOver(false)
+    if (extractingShot) return
+    const file = Array.from(e.dataTransfer.files ?? []).find((f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name))
+    if (file) {
+      void importFromScreenshot(file)
+      return
+    }
+    setError('Drop a screenshot image file (PNG, JPG, WebP) here — or press Win+Shift+S then Ctrl+V.')
   }
 
   function rename(id: string, field: 'name' | 'sku', value: string) {
@@ -210,20 +237,30 @@ export function ComponentsSection({
         <button
           type="button"
           onClick={() => shotInputRef.current?.click()}
+          onDragOver={handleShotDragOver}
+          onDragEnter={handleShotDragOver}
+          onDragLeave={handleShotDragLeave}
+          onDrop={handleShotDrop}
           disabled={extractingShot}
-          title="Upload a screenshot of the brand's Accessories modal, webpage, or PDF table to extract all accessory names, SKUs, and pack sizes via AI Vision"
+          title="Drag & drop a screenshot here, click to upload, or press Ctrl+V to extract all accessory names, SKUs, and pack sizes via AI Vision"
           style={{
-            fontSize: '0.75rem', fontWeight: 700, color: '#fff',
-            background: extractingShot ? '#94a3b8' : '#185D7A', border: 'none',
-            borderRadius: 6, padding: '0.34rem 0.65rem', cursor: extractingShot ? 'default' : 'pointer',
-            whiteSpace: 'nowrap',
+            fontSize: '0.75rem', fontWeight: 700,
+            color: shotDragOver ? '#0f4c64' : '#fff',
+            background: extractingShot ? '#94a3b8' : shotDragOver ? '#e0f2fe' : '#185D7A',
+            border: shotDragOver ? '2px dashed #0284c7' : '1.5px dashed rgba(255,255,255,0.45)',
+            borderRadius: 6, padding: '0.36rem 0.7rem', cursor: extractingShot ? 'default' : 'pointer',
+            whiteSpace: 'nowrap', transition: 'all 120ms ease',
           }}
         >
-          {extractingShot ? 'Reading screenshot…' : '📷 Import SKUs from screenshot'}
+          {extractingShot
+            ? 'Reading screenshot…'
+            : shotDragOver
+              ? '📥 Drop screenshot to import SKUs'
+              : '📷 Drop or click screenshot to import SKUs'}
         </button>
       </div>
       <div style={{ fontSize: '0.7rem', color: 'var(--ds-text-muted, #64748b)', marginBottom: '0.5rem', lineHeight: 1.4 }}>
-        Tip: upload a screenshot of an Accessories page to pull all SKUs at once, and <strong>drag photos from another tab</strong> (or right-click → Copy image → <strong>Ctrl+V</strong>) onto any <strong>+ Pic</strong> box.
+        Tip: <strong>drag &amp; drop</strong> an Accessories screenshot onto the blue button (or <strong>Win+Shift+S → Ctrl+V</strong> anywhere here) to pull all SKUs at once, and <strong>drag photos from another tab</strong> onto any <strong>+ Pic</strong> box.
       </div>
       {pullMsg && <div style={{ fontSize: '0.76rem', color: '#16a34a', marginBottom: '0.5rem', fontWeight: 600 }}>{pullMsg}</div>}
       {components.map((c) => (
