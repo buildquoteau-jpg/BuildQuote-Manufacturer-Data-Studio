@@ -67,6 +67,7 @@ export function SystemWorkspaceShell({
   galleryImages,
   ownSystems,
   sourceDocumentId,
+  sourceDocCount = 0,
   customDocumentLinks,
   linkLibrary,
 }: {
@@ -93,6 +94,7 @@ export function SystemWorkspaceShell({
   galleryImages: GalleryImage[]
   ownSystems: { id: string; name: string }[]
   sourceDocumentId: string | null
+  sourceDocCount?: number
   customDocumentLinks: CustomDocumentLink[]
   linkLibrary: LinkLibraryEntry[]
 }) {
@@ -142,6 +144,28 @@ export function SystemWorkspaceShell({
 
   const identityNeeds = needsCountFor(identityFacts)
   const attributeNeeds = needsCountFor(attributeFacts)
+
+  // Mirror every assertion emitted by buildFactsForCanonicalSystem() —
+  // core descriptors + custom technical attributes + knowledge_assertions —
+  // so "What the AI knows (N)", JSON-LD, and Agent Ready match 1-for-1.
+  const customAttrFacts: FactViewModel[] = customAttrs.map((attr) => ({
+    predicate: 'bq:customAttribute',
+    claimType: 'manufacturer_statement',
+    uiSection: 'attributes',
+    label: attr.label,
+    value: attr.value,
+    rawValue: { label: attr.label, value: attr.value },
+    origin: 'manufacturer_supplied',
+    epistemicStatus: 'unverified',
+    sourceLine: null,
+    sourceDocumentId: null,
+    sourcePageNumber: null,
+  }))
+  const documentFacts = allFacts.filter((f) => f.uiSection === 'documents')
+  const aiFacts: FactViewModel[] = [...identityFacts, ...attributeFacts, ...documentFacts, ...customAttrFacts, ...applicationFacts]
+  const profileSkuCount = profiles.filter((p) => !!p.product_code?.trim()).length
+  const componentSkuCount = components.filter((c) => !!c.sku?.trim()).length
+  const aiRelationships = previewSystem.system_relationships ?? []
 
   const identityStatus: SectionStatus = identityNeeds > 0 ? 'warn' : identityFacts.length > 0 ? 'ok' : 'empty'
   const attributeStatus: SectionStatus = attributeNeeds > 0 ? 'warn' : attributeFacts.length > 0 ? 'ok' : 'empty'
@@ -374,7 +398,7 @@ export function SystemWorkspaceShell({
         <div style={{ position: 'sticky', top: '1rem' }}>
           <div style={{ display: 'flex', gap: '0.3rem', marginBottom: '0.7rem', background: '#f1f5f9', padding: '3px', borderRadius: 8, width: 'fit-content' }}>
             <TabButton label="Customer card" active={tab === 'card'} onClick={() => setTab('card')} />
-            <TabButton label={`What the AI knows (${allFacts.length})`} active={tab === 'ai'} onClick={() => setTab('ai')} />
+            <TabButton label={`What the AI knows (${aiFacts.length})`} active={tab === 'ai'} onClick={() => setTab('ai')} />
             <TabButton label="JSON-LD" active={tab === 'jsonld'} onClick={() => setTab('jsonld')} />
           </div>
 
@@ -395,17 +419,57 @@ export function SystemWorkspaceShell({
                   /api/cards/{previewSystem.slug}/knowledge.jsonld?m={manufacturerSlug}
                 </a>.
               </p>
-              {allFacts.length === 0 && (
+              {/* Structured catalogue & relationships also embedded in JSON-LD */}
+              <div style={{
+                marginBottom: '0.75rem', padding: '0.6rem 0.7rem', borderRadius: 8,
+                background: '#f8fafc', border: '1px solid var(--ds-border, #e5e7eb)', fontSize: '0.75rem',
+              }}>
+                <div style={{ fontSize: '0.68rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--ds-text-faint, #64748b)', marginBottom: '0.35rem' }}>
+                  Structured catalogue in JSON-LD
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                  <span style={{ padding: '2px 7px', borderRadius: 99, background: '#fff', border: '1px solid #e2e8f0', color: '#0f172a', fontWeight: 600 }}>
+                    Variants: {profiles.length}{profiles.length > 0 ? ` (${profileSkuCount} SKUs)` : ''}
+                  </span>
+                  <span style={{ padding: '2px 7px', borderRadius: 99, background: '#fff', border: '1px solid #e2e8f0', color: '#0f172a', fontWeight: 600 }}>
+                    Colours: {colours.length}
+                  </span>
+                  <span style={{ padding: '2px 7px', borderRadius: 99, background: '#fff', border: '1px solid #e2e8f0', color: '#0f172a', fontWeight: 600 }}>
+                    Components: {components.length}{components.length > 0 ? ` (${componentSkuCount} SKUs)` : ''}
+                  </span>
+                  <span style={{ padding: '2px 7px', borderRadius: 99, background: '#fff', border: '1px solid #e2e8f0', color: '#0f172a', fontWeight: 600 }}>
+                    Relationships: {aiRelationships.length}
+                  </span>
+                  {sourceDocCount > 0 && (
+                    <span style={{ padding: '2px 7px', borderRadius: 99, background: '#fff', border: '1px solid #e2e8f0', color: '#0f172a', fontWeight: 600 }}>
+                      Source docs: {sourceDocCount}
+                    </span>
+                  )}
+                </div>
+                {aiRelationships.length > 0 && (
+                  <div style={{ marginTop: '0.45rem', paddingTop: '0.4rem', borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                    {aiRelationships.map((r, i) => (
+                      <div key={i} style={{ fontSize: '0.74rem', color: '#334155' }}>
+                        <strong>{r.relation === 'incompatible_with' ? 'Do not use with' : r.relation === 'compatible_with' ? 'Works with' : r.relation.replace(/_/g, ' ')}:</strong>{' '}
+                        {r.target_name}
+                        {r.reason ? <span style={{ color: '#64748b' }}> — {r.reason}</span> : null}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {aiFacts.length === 0 && (
                 <div style={{ fontSize: '0.8rem', color: 'var(--ds-text-faint, #9ca3af)', fontStyle: 'italic', marginBottom: '0.6rem' }}>
                   No extracted facts yet — upload PDF guides on Setup and run extraction.
                 </div>
               )}
-              {allFacts.map((f, idx) => (
+              {aiFacts.map((f, idx) => (
                 <FactRow
-                  key={`${f.predicate}-${idx}`}
+                  key={`${f.predicate}-${f.label}-${idx}`}
                   label={f.label} predicate={f.predicate} claimType={f.claimType}
                   value={f.value} rawValue={f.rawValue} origin={f.origin} epistemicStatus={f.epistemicStatus}
-                  sourceLine={f.sourceLine} systemId={systemId} manufacturerId={manufacturerId} readOnly
+                  sourceLine={f.sourceLine} conditions={f.conditions} quote={f.quote}
+                  systemId={systemId} manufacturerId={manufacturerId} readOnly
                 />
               ))}
               {Object.keys(coverage).length > 0 && (

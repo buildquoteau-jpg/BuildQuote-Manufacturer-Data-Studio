@@ -243,12 +243,13 @@ export async function buildCardSnapshot(
     warnings.push(`Stockists unavailable (${err instanceof Error ? err.message : 'error'}).`)
   }
 
-  // ── Relationships & Negative Constraints (AI schema → customer card). Fails soft. ──
+  // ── Relationships, Negative Constraints & Verified Core Overrides (AI schema → customer card). Fails soft. ──
   try {
     const { fetchCanonicalSystemBundleById } = await import('@/lib/knowledge/fetchCanonicalKnowledgeData')
-    const { buildApplicationFacts } = await import('@/lib/knowledge/buildSystemKnowledge')
+    const { applyVerifiedCoreFieldOverrides, buildApplicationFacts } = await import('@/lib/knowledge/buildSystemKnowledge')
     const bundle = await fetchCanonicalSystemBundleById(stagedSystemId)
     if (bundle) {
+      applyVerifiedCoreFieldOverrides(system, bundle)
       const cardRels = bundle.systemRelationships
         .map((r) => {
           const targetName = r.target_staged_system_id

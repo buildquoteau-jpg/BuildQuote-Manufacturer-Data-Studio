@@ -36,6 +36,7 @@ import type {
 import type {
   CanonicalSystemBundle,
   FieldVerificationRow,
+  KnowledgeAssertionRow,
   ParserEvidenceRow,
 } from './fetchCanonicalKnowledgeData'
 import type { SystemCardSystem } from '@/components/system-card-renderer/types'
@@ -85,17 +86,17 @@ export const SYSTEM_FIELD_DESCRIPTORS: FieldDescriptor[] = [
 ]
 
 // Categories the customer card / staged schema can express today but this
-// generator does not yet turn into assertions — surfaced honestly as
+// system has no assertions or relationships for yet — surfaced honestly as
 // coverage, not silence and not a fabricated per-product gap.
 export const NOT_YET_EXTRACTED_COVERAGE: Record<string, string> = {
-  installationMethods: 'not_yet_extracted — pending the knowledge parser (design doc §7)',
-  fixingRequirements: 'not_yet_extracted — pending the knowledge parser',
-  applications: 'not_yet_extracted — pending the knowledge parser',
-  compatibility: 'not_yet_captured — pending the Relationships panel (design doc §6.3/§7.3)',
-  incompatibility: 'not_yet_captured — pending the Relationships panel',
-  certification: 'not_yet_captured — no certification data model yet',
-  standards: 'not_yet_captured — no standards data model yet',
-  environmentalConstraints: 'not_yet_captured — no environmental-envelope data model yet',
+  installationMethods: 'not_yet_extracted — none extracted or recorded yet',
+  fixingRequirements: 'not_yet_extracted — none extracted or recorded yet',
+  applications: 'not_yet_extracted — none extracted or recorded yet',
+  compatibility: 'not_yet_captured — no compatible systems recorded yet',
+  incompatibility: 'not_yet_captured — no incompatibilities recorded yet',
+  certification: 'not_yet_captured — none extracted or recorded yet',
+  standards: 'not_yet_captured — none extracted or recorded yet',
+  environmentalConstraints: 'not_yet_captured — none extracted or recorded yet',
 }
 
 // Which NOT_YET_EXTRACTED_COVERAGE key becomes actually-covered once at
@@ -295,10 +296,122 @@ export function humanizePredicate(predicate: string): string {
     .replace(/^./, (c) => c.toUpperCase())
 }
 
-function buildKnowledgeAssertionFacts(bundle: CanonicalSystemBundle, inputs: FactInputs): BuiltFact[] {
+const CORE_SYSTEM_PREDICATES = new Set(SYSTEM_FIELD_DESCRIPTORS.map((d) => d.predicate))
+const DESCRIPTOR_BY_PREDICATE = new Map(SYSTEM_FIELD_DESCRIPTORS.map((d) => [d.predicate, d]))
+
+const CORE_STATUS_RANK: Record<string, number> = {
+  manufacturer_corrected: 4,
+  manufacturer_verified: 3,
+  buildquote_checked: 2,
+  disputed: 2,
+  not_applicable: 2,
+  unknown: 2,
+  not_specified: 2,
+  stale: 1,
+  unverified: 1,
+}
+
+function extractAssertionScalar(row: KnowledgeAssertionRow): unknown {
+  const v = row.object_value
+  if (v && typeof v === 'object' && 'value' in (v as Record<string, unknown>)) {
+    return (v as Record<string, unknown>).value
+  }
+  return v
+}
+
+function coerceBool(val: unknown): boolean | null {
+  if (typeof val === 'boolean') return val
+  if (val == null) return null
+  const s = String(val).trim().toLowerCase()
+  if (s === 'true' || s === 'yes' || s === '1') return true
+  if (s === 'false' || s === 'no' || s === '0') return false
+  return null
+}
+
+/**
+ * Resolve the single winning system-scoped `knowledge_assertions` row per core
+ * predicate (if any). Prevents duplicate / contradictory core facts when both
+ * `staged_systems` columns and `knowledge_assertions` exist for the same field.
+ */
+function buildCoreAssertionMap(bundle: CanonicalSystemBundle): Map<string, KnowledgeAssertionRow> {
+  const winners = new Map<string, KnowledgeAssertionRow>()
+  for (const row of bundle.knowledgeAssertions) {
+    if (row.staged_system_id === null || !CORE_SYSTEM_PREDICATES.has(row.predicate)) continue
+    const prev = winners.get(row.predicate)
+    if (!prev) {
+      winners.set(row.predicate, row)
+      continue
+    }
+    const prevRank = CORE_STATUS_RANK[prev.epistemic_status] ?? 0
+    const nextRank = CORE_STATUS_RANK[row.epistemic_status] ?? 0
+    if (nextRank > prevRank || (nextRank === prevRank && row.created_at > prev.created_at)) {
+      winners.set(row.predicate, row)
+    }
+  }
+  return winners
+}
+
+function resolveEffectiveCoreValue<T>(
+  bundle: CanonicalSystemBundle,
+  coreAssertions: Map<string, KnowledgeAssertionRow>,
+  fieldName: keyof CanonicalSystemBundle['system'],
+  predicate: string,
+): T {
+  const raw = bundle.system[fieldName] as unknown
+  const row = coreAssertions.get(predicate)
+  if (!row) return raw as T
+  if (row.epistemic_status !== 'manufacturer_corrected' && row.epistemic_status !== 'manufacturer_verified') {
+    return raw as T
+  }
+  const scalar = extractAssertionScalar(row)
+  if (scalar === null || scalar === undefined || scalar === '') return raw as T
+  const desc = DESCRIPTOR_BY_PREDICATE.get(predicate)
+  if (desc?.isBoolean) {
+    const b = coerceBool(scalar)
+    return (b !== null ? b : raw) as T
+  }
+  return String(scalar) as unknown as T
+}
+
+/**
+ * Overlay manufacturer-verified / manufacturer-corrected core assertions onto
+ * a Customer Card `SystemCardSystem` object so Customer Card preview and
+ * Publish live stay in lockstep with Workspace / JSON-LD / Agent Ready even
+ * when an older edit only wrote to `knowledge_assertions`.
+ */
+export function applyVerifiedCoreFieldOverrides(
+  system: SystemCardSystem,
+  bundle: CanonicalSystemBundle,
+): void {
+  const coreAssertions = buildCoreAssertionMap(bundle)
+  const target = system as unknown as Record<string, unknown>
+  for (const d of SYSTEM_FIELD_DESCRIPTORS) {
+    const row = coreAssertions.get(d.predicate)
+    if (!row) continue
+    if (row.epistemic_status !== 'manufacturer_corrected' && row.epistemic_status !== 'manufacturer_verified') continue
+    const scalar = extractAssertionScalar(row)
+    if (scalar === null || scalar === undefined || scalar === '') continue
+    if (d.isBoolean) {
+      const b = coerceBool(scalar)
+      if (b !== null) target[d.fieldName] = b
+    } else {
+      target[d.fieldName] = String(scalar)
+    }
+  }
+}
+
+function buildKnowledgeAssertionFacts(
+  bundle: CanonicalSystemBundle,
+  inputs: FactInputs,
+  coreAssertions: Map<string, KnowledgeAssertionRow>,
+): BuiltFact[] {
   const out: BuiltFact[] = []
 
   for (const row of bundle.knowledgeAssertions) {
+    // Deduplicate system-scoped core predicates: only emit the single winning row.
+    if (row.staged_system_id !== null && CORE_SYSTEM_PREDICATES.has(row.predicate)) {
+      if (coreAssertions.get(row.predicate)?.id !== row.id) continue
+    }
     const factId = nextFactId(bundle, inputs.factCounter)
     const status = row.epistemic_status as EpistemicStatus
     const trustLevel = trustLevelFor(status)
@@ -307,9 +420,7 @@ function buildKnowledgeAssertionFacts(bundle: CanonicalSystemBundle, inputs: Fac
     const isCompanyLevel = row.staged_system_id === null
 
     const objectValue = row.object_value
-    const valuePart = objectValue && typeof objectValue === 'object' && 'value' in (objectValue as Record<string, unknown>)
-      ? (objectValue as Record<string, unknown>).value
-      : objectValue
+    const valuePart = extractAssertionScalar(row)
     const condition = objectValue && typeof objectValue === 'object' && 'condition' in (objectValue as Record<string, unknown>)
       ? ((objectValue as Record<string, unknown>).condition as string | null)
       : null
@@ -319,7 +430,9 @@ function buildKnowledgeAssertionFacts(bundle: CanonicalSystemBundle, inputs: Fac
     const primaryEvidence = evidenceRows[0]
     const sourceDoc = primaryEvidence?.source_document_id ? bundle.sourceDocuments.get(primaryEvidence.source_document_id) : undefined
 
-    const label = humanizePredicate(row.predicate)
+    const descriptor = DESCRIPTOR_BY_PREDICATE.get(row.predicate)
+    const label = descriptor?.label ?? humanizePredicate(row.predicate)
+    const term = queryTermFor(row.predicate)
     const isVerified = status === 'manufacturer_verified' || status === 'manufacturer_corrected'
 
     const evidence: EvidenceReference[] = evidenceRows.length
@@ -389,6 +502,7 @@ function buildKnowledgeAssertionFacts(bundle: CanonicalSystemBundle, inputs: Fac
         : {}),
       'bq:retrievalText': retrievalText,
       'bq:canonicalAssertion': { '@id': factId },
+      ...(term ? { 'bq:queryTerms': [{ concept: term.concept, synonyms: term.synonyms }] } : {}),
     }
 
     out.push({ compact, atomic })
@@ -422,8 +536,6 @@ export type ApplicationFactSource = {
   conditions: string[]
   isCompanyLevel: boolean
 }
-
-const CORE_SYSTEM_PREDICATES = new Set(SYSTEM_FIELD_DESCRIPTORS.map((d) => d.predicate))
 
 export function buildApplicationFacts(bundle: CanonicalSystemBundle): ApplicationFactSource[] {
   return bundle.knowledgeAssertions
@@ -659,13 +771,20 @@ export type SystemFacts = {
 export function buildFactsForCanonicalSystem(bundle: CanonicalSystemBundle): SystemFacts {
   const systemUrl = `${STUDIO_ORIGIN}/cards/${bundle.manufacturer.slug}/${bundle.system.slug}`
   const manufacturerUrl = `${STUDIO_ORIGIN}/manufacturers/${bundle.manufacturer.slug}`
+  const coreAssertions = buildCoreAssertionMap(bundle)
+  const effectiveName = resolveEffectiveCoreValue<string>(bundle, coreAssertions, 'name', 'bq:name') || bundle.system.name
   const factCounter = { n: 0 }
-  const inputs: FactInputs = { bundle, systemUrl, manufacturerUrl, subjectName: bundle.system.name, factCounter }
+  const inputs: FactInputs = { bundle, systemUrl, manufacturerUrl, subjectName: effectiveName, factCounter }
 
   const compactAssertions: Assertion[] = []
   const atomicAssertions: AtomicAssertion[] = []
 
   for (const d of SYSTEM_FIELD_DESCRIPTORS) {
+    // If a system-scoped `knowledge_assertions` row exists for this core
+    // predicate, skip emitting the raw staged_systems descriptor fact so
+    // `buildKnowledgeAssertionFacts` emits the single authoritative assertion
+    // (no duplicate or contradictory core facts in JSON-LD / Agent Ready).
+    if (coreAssertions.has(d.predicate)) continue
     const raw = (bundle.system as unknown as Record<string, unknown>)[d.fieldName]
     if (raw === null || raw === undefined || raw === '') continue
     if (d.isBoolean && typeof raw !== 'boolean') continue
@@ -709,28 +828,28 @@ export function buildFactsForCanonicalSystem(bundle: CanonicalSystemBundle): Sys
       '@type': 'bq:AtomicAssertion',
       'bq:system': { '@id': systemUrl },
       'bq:manufacturer': { '@id': manufacturerUrl },
-      'bq:subject': bundle.system.name,
+      'bq:subject': effectiveName,
       'bq:claim': `${attr.label}: ${attr.value}.`,
       'bq:claimType': 'manufacturer_statement',
       'bq:epistemicStatus': 'unverified',
       'bq:trustLevel': 'extracted',
       'bq:answerPolicy': 'answer_with_source',
-      'bq:retrievalText': `${bundle.system.name} (${bundle.manufacturer.name}). ${attr.label}: ${attr.value}.`,
+      'bq:retrievalText': `${effectiveName} (${bundle.manufacturer.name}). ${attr.label}: ${attr.value}.`,
       'bq:canonicalAssertion': { '@id': factId },
     })
   }
 
   // knowledge_assertions — installation/application/performance facts from
-  // the knowledge parser + system-identity parser, and company-wide answers
-  // from the Company Knowledge panel, inherited onto this system.
-  for (const built of buildKnowledgeAssertionFacts(bundle, inputs)) {
+  // the knowledge parser + system-identity parser, verified/corrected core
+  // fields, and company-wide answers from the Company Knowledge panel.
+  for (const built of buildKnowledgeAssertionFacts(bundle, inputs, coreAssertions)) {
     compactAssertions.push(built.compact)
     atomicAssertions.push(built.atomic)
   }
 
   const retrievalDocuments = [
-    ...buildRetrievalDocuments(bundle.system.slug, bundle.system.name, bundle.manufacturer.name, atomicAssertions),
-    ...buildDocumentSummaryRetrievalDocuments(bundle, bundle.system.slug, bundle.system.name, bundle.manufacturer.name),
+    ...buildRetrievalDocuments(bundle.system.slug, effectiveName, bundle.manufacturer.name, atomicAssertions),
+    ...buildDocumentSummaryRetrievalDocuments(bundle, bundle.system.slug, effectiveName, bundle.manufacturer.name),
   ]
 
   // Dedup query terms actually used.
@@ -756,6 +875,13 @@ export function buildFromCanonical(bundle: CanonicalSystemBundle): KnowledgeObje
     retrievalDocuments, queryTerms, knowledgeGaps,
   } = buildFactsForCanonicalSystem(bundle)
   const relationships = buildRelationships(bundle)
+  const coreAssertions = buildCoreAssertionMap(bundle)
+
+  const effectiveName = resolveEffectiveCoreValue<string>(bundle, coreAssertions, 'name', 'bq:name') || bundle.system.name
+  const effectiveSku = resolveEffectiveCoreValue<string | null>(bundle, coreAssertions, 'product_code', 'bq:productCode')
+  const effectiveCategory = resolveEffectiveCoreValue<string | null>(bundle, coreAssertions, 'category', 'bq:category')
+  const effectiveSubcategory = resolveEffectiveCoreValue<string | null>(bundle, coreAssertions, 'subcategory', 'bq:subcategory')
+  const effectiveDescription = resolveEffectiveCoreValue<string | null>(bundle, coreAssertions, 'description', 'bq:description')
 
   return {
     '@context': KNOWLEDGE_CONTEXT,
@@ -766,10 +892,10 @@ export function buildFromCanonical(bundle: CanonicalSystemBundle): KnowledgeObje
     'bq:generatedAt': new Date().toISOString(),
     'bq:canonicalUrl': systemUrl,
     'bq:customerCardUrl': `https://buildquote.com.au/library/${bundle.manufacturer.slug}/${bundle.system.slug}`,
-    name: bundle.system.name,
-    ...(bundle.system.product_code ? { sku: bundle.system.product_code } : {}),
-    ...(bundle.system.category ? { category: [bundle.system.category, bundle.system.subcategory].filter(Boolean).join(' > ') } : {}),
-    ...(bundle.system.description ? { description: bundle.system.description } : {}),
+    name: effectiveName,
+    ...(effectiveSku ? { sku: effectiveSku } : {}),
+    ...(effectiveCategory ? { category: [effectiveCategory, effectiveSubcategory].filter(Boolean).join(' > ') } : {}),
+    ...(effectiveDescription ? { description: effectiveDescription } : {}),
     manufacturer: {
       '@type': 'Organization',
       '@id': manufacturerUrl,

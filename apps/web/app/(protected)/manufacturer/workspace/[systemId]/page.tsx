@@ -9,6 +9,7 @@ import { SystemWorkspaceShell } from '@/components/workspace/SystemWorkspaceShel
 import { WORKSPACE_REDESIGN_ENABLED } from '@/lib/workspaceRedesignFlag'
 import { fetchCanonicalSystemBundleById } from '@/lib/knowledge/fetchCanonicalKnowledgeData'
 import {
+  applyVerifiedCoreFieldOverrides,
   buildFromCanonical,
   buildFactsForCanonicalSystem,
   buildApplicationFacts,
@@ -74,10 +75,13 @@ export default async function SystemWorkspacePage({
   let coverage: Record<string, string> = NOT_YET_EXTRACTED_COVERAGE
   let knowledgeJsonLd: Record<string, unknown> | null = null
   let effectiveSlug = system.slug || previewSystem.slug
+  let sourceDocCount = 0
 
   const bundle = await fetchCanonicalSystemBundleById(system.id)
   if (bundle) {
     effectiveSlug = bundle.system.slug || effectiveSlug
+    sourceDocCount = bundle.systemSources.length
+    applyVerifiedCoreFieldOverrides(previewSystem, bundle)
     knowledgeJsonLd = buildFromCanonical(bundle) as unknown as Record<string, unknown>
     const { compactAssertions, atomicAssertions } = buildFactsForCanonicalSystem(bundle)
     const byPredicate = new Map(compactAssertions.map((a) => [a['bq:predicate'], a]))
@@ -90,13 +94,17 @@ export default async function SystemWorkspacePage({
         const sourceLine = doc
           ? `${doc.document_name}${pe?.source_page_number ? `, page ${pe.source_page_number}` : ''}`
           : null
+        const rawObj = assertion['bq:objectValue']
+        const scalarVal = rawObj && typeof rawObj === 'object' && 'value' in (rawObj as Record<string, unknown>)
+          ? (rawObj as Record<string, unknown>).value
+          : rawObj
         return {
           predicate: d.predicate,
           claimType: d.claimType,
           uiSection: d.uiSection,
           label: d.label,
-          value: String(assertion['bq:objectValue'] ?? ''),
-          rawValue: assertion['bq:objectValue'],
+          value: String(scalarVal ?? ''),
+          rawValue: scalarVal,
           origin: assertion['bq:origin'],
           epistemicStatus: assertion['bq:epistemicStatus'],
           sourceLine,
@@ -209,6 +217,7 @@ export default async function SystemWorkspacePage({
         galleryImages={system.gallery_images ?? []}
         ownSystems={result.systems.filter((s) => s.id !== system.id).map((s) => ({ id: s.id, name: s.name }))}
         sourceDocumentId={system.source_document_id}
+        sourceDocCount={sourceDocCount}
         customDocumentLinks={system.custom_document_links ?? []}
         linkLibrary={linkLibrary}
       />

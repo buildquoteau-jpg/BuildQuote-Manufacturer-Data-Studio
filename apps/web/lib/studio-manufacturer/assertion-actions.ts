@@ -22,8 +22,84 @@ import { createStudioServerClient } from '@/lib/supabase/server'
 import { assertManufacturerAccess } from './verification-actions'
 import { isTighteningOverride, resolveAnswerPolicy } from '@/lib/knowledge/vocabulary'
 import type { AnswerPolicy, ClaimType, EpistemicStatus } from '@/lib/knowledge/vocabulary'
+import { SYSTEM_FIELD_DESCRIPTORS } from '@/lib/knowledge/buildSystemKnowledge'
 
 export type AssertionActionResult = { ok: true; id: string } | { ok: false; error: string }
+
+const DESCRIPTOR_BY_PREDICATE = new Map(SYSTEM_FIELD_DESCRIPTORS.map((d) => [d.predicate, d]))
+
+function coerceBooleanField(val: unknown): boolean | null {
+  if (typeof val === 'boolean') return val
+  if (val == null) return null
+  const s = String(val).trim().toLowerCase()
+  if (s === 'true' || s === 'yes' || s === '1') return true
+  if (s === 'false' || s === 'no' || s === '0') return false
+  return null
+}
+
+/**
+ * Keep `staged_systems` and `field_verifications` in lockstep when a core
+ * system predicate (name, category, subcategory, description, bal_rating, etc.)
+ * is verified or corrected in the System Workspace. Without this, Customer card
+ * preview, Publish live, and Clean re-extract read stale `staged_systems` columns
+ * while `knowledge_assertions` holds the manufacturer's newer value.
+ */
+async function syncCoreFieldToStagedSystem(
+  supabase: ReturnType<typeof createStudioServerClient>,
+  systemId: string,
+  userId: string,
+  predicate: string,
+  value: unknown,
+  status: 'approved' | 'edited',
+  extractedValue?: unknown,
+): Promise<void> {
+  const desc = DESCRIPTOR_BY_PREDICATE.get(predicate)
+  if (!desc) return
+
+  const now = new Date().toISOString()
+  const typedValue = desc.isBoolean
+    ? coerceBooleanField(value)
+    : (value == null ? null : String(value).trim() || null)
+  const verifiedText = typedValue == null ? null : String(typedValue)
+  const extractedText = extractedValue == null ? null : String(extractedValue)
+
+  try {
+    await supabase
+      .from('field_verifications')
+      .upsert(
+        {
+          entity_type: 'staged_system',
+          entity_id: systemId,
+          field_name: desc.fieldName,
+          extracted_value: extractedText,
+          verified_value: verifiedText,
+          status,
+          reviewer_id: userId,
+          reviewed_at: now,
+          updated_at: now,
+        },
+        { onConflict: 'entity_type,entity_id,field_name' },
+      )
+  } catch {
+    // Non-fatal — knowledge_assertions row is already persisted
+  }
+
+  if (status === 'edited') {
+    try {
+      await supabase
+        .from('staged_systems')
+        .update({ [desc.fieldName]: typedValue, updated_at: now })
+        .eq('id', systemId)
+      await supabase
+        .from('staged_systems')
+        .update({ publish_status: 'published_with_changes' })
+        .eq('id', systemId)
+        .eq('publish_status', 'published')
+    } catch {
+      // Non-fatal
+    }
+  }
+}
 
 function isMissingSchemaError(message: string | undefined): boolean {
   return /knowledge_assertions|does not exist|42P01|42703/i.test(message ?? '')
@@ -43,6 +119,8 @@ async function findOrCreateAssertion(
     .select('id, epistemic_status')
     .eq('staged_system_id', systemId)
     .eq('predicate', predicate)
+    .neq('epistemic_status', 'superseded')
+    .order('created_at', { ascending: false })
     .limit(1)
   if (findErr) {
     if (isMissingSchemaError(findErr.message)) {
@@ -103,6 +181,7 @@ async function verifyAssertionCore(
       .eq('id', assertionId)
       .eq('staged_system_id', systemId)
     if (error) return { ok: false, error: error.message }
+    await syncCoreFieldToStagedSystem(supabase, systemId, userId, predicate, objectValue, 'approved', objectValue)
     return { ok: true, id: assertionId }
   }
 
@@ -119,6 +198,7 @@ async function verifyAssertionCore(
     })
     .eq('id', found.id)
   if (error) return { ok: false, error: error.message }
+  await syncCoreFieldToStagedSystem(supabase, systemId, userId, predicate, objectValue, 'approved', objectValue)
   return { ok: true, id: found.id }
 }
 
@@ -186,6 +266,9 @@ export async function bulkVerifyAssertions(
       .in('id', ids)
       .eq('staged_system_id', systemId)
     for (const item of withId) {
+      if (!error) {
+        await syncCoreFieldToStagedSystem(supabase, systemId, auth.userId, item.predicate, item.objectValue, 'approved', item.objectValue)
+      }
       results.push(error ? { predicate: item.predicate, ok: false, error: error.message } : { predicate: item.predicate, ok: true })
     }
   }
@@ -241,6 +324,7 @@ export async function correctAssertion(
     .select('id')
     .single()
   if (error || !created) return { ok: false, error: error?.message ?? 'Could not save the correction.' }
+  await syncCoreFieldToStagedSystem(supabase, systemId, auth.userId, predicate, correctedValue, 'edited', originalValue)
   return { ok: true, id: created.id }
 }
 
