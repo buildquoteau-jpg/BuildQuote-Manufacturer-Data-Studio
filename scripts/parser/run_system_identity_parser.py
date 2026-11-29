@@ -737,7 +737,7 @@ def main():
             try:
                 fv_rows = sb_get(
                     supabase_url, headers, "field_verifications",
-                    f"entity_type=eq.system&entity_id=eq.{args.staged_system_id}&status=in.(approved,edited)&select=field_name",
+                    f"entity_type=in.(staged_system,system)&entity_id=eq.{args.staged_system_id}&status=in.(approved,edited)&select=field_name",
                 )
                 protected_fields = {r["field_name"] for r in fv_rows if r.get("field_name")}
                 print(f"[identity-parser] refresh-unverified mode: protecting {len(protected_fields)} verified/edited field(s)")
