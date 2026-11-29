@@ -578,6 +578,18 @@ export function SetupFlowClient({
                 Clean re-extract (Vision + refresh unverified)
               </button>
             </div>
+            <div style={{
+              marginTop: '0.7rem', padding: '0.6rem 0.75rem', borderRadius: 8,
+              background: '#f8fafc', border: '1px solid var(--ds-border, #e2e8f0)',
+              fontSize: '0.74rem', color: 'var(--ds-text-muted, #475569)', lineHeight: 1.55,
+            }}>
+              <div>
+                <strong>Re-run extraction</strong> — Fast (~1–2 min). Keeps your existing profiles, components &amp; photos, and pulls in any newly added PDFs or missing facts.
+              </div>
+              <div style={{ marginTop: '0.25rem' }}>
+                <strong>Clean re-extract (Vision + refresh unverified)</strong> — Full refresh (~3–5 min). Best for older cards: re-scans PDFs with Vision tables and replaces old unverified rows while keeping all verified facts, photos &amp; swatches safe.
+              </div>
+            </div>
           </>
         ) : (
           <>
@@ -613,6 +625,18 @@ export function SetupFlowClient({
               >
                 Clean re-extract (Vision + refresh unverified)
               </button>
+            </div>
+            <div style={{
+              marginTop: '0.7rem', padding: '0.6rem 0.75rem', borderRadius: 8,
+              background: '#f8fafc', border: '1px solid var(--ds-border, #e2e8f0)',
+              fontSize: '0.74rem', color: 'var(--ds-text-muted, #475569)', lineHeight: 1.55,
+            }}>
+              <div>
+                <strong>Create System Card</strong> — Standard first-time extraction from your uploaded PDFs.
+              </div>
+              <div style={{ marginTop: '0.25rem' }}>
+                <strong>Clean re-extract (Vision + refresh unverified)</strong> — Use for older cards: forces a fresh Vision table re-scan and refreshes unverified rows while keeping verified facts, photos &amp; swatches safe.
+              </div>
             </div>
           </>
         )}
