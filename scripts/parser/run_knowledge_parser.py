@@ -142,14 +142,88 @@ def sb_patch(supabase_url: str, headers: dict, table: str, params: str, data: di
 # parser's cross-manufacturer batch volume — the added complexity of the
 # batch/OpenAI dual-provider path isn't earned here.)
 
+MAX_OUTPUT_TOKENS = 16384
+MAX_CHUNK_CHARS = 7500
+
+
+def split_oversized_chunks(chunks: list[dict], max_chars: int = MAX_CHUNK_CHARS) -> list[dict]:
+    """Sub-split giant Docling chunks (>7,500 chars) on paragraph/line boundaries
+    so Claude never hits output token limits on dense 7-page install guides or
+    warranty PDFs, while keeping the original chunk id and page provenance."""
+    out: list[dict] = []
+    for chunk in chunks:
+        text = chunk.get("raw_text") or ""
+        if len(text) <= max_chars:
+            out.append(chunk)
+            continue
+        paragraphs = re.split(r"\n{2,}", text)
+        buf = ""
+        part_idx = 0
+        for para in paragraphs:
+            para = para.strip()
+            if not para:
+                continue
+            if len(para) > max_chars:
+                # Split huge single block by lines
+                for line in para.splitlines():
+                    if buf and len(buf) + len(line) + 1 > max_chars:
+                        part_idx += 1
+                        out.append({**chunk, "raw_text": buf, "_subpart": part_idx})
+                        buf = line
+                    else:
+                        buf = f"{buf}\n{line}" if buf else line
+            elif buf and len(buf) + len(para) + 2 > max_chars:
+                part_idx += 1
+                out.append({**chunk, "raw_text": buf, "_subpart": part_idx})
+                buf = para
+            else:
+                buf = f"{buf}\n\n{para}" if buf else para
+        if buf:
+            part_idx += 1
+            out.append({**chunk, "raw_text": buf, "_subpart": part_idx})
+    return out
+
+
+def _salvage_truncated_json(raw: str, array_keys: tuple[str, ...]) -> dict | None:
+    """If Claude's JSON output was truncated mid-string near max_tokens, salvage
+    every complete object inside each named top-level array instead of throwing
+    away the entire chunk."""
+    decoder = json.JSONDecoder()
+    salvaged: dict[str, list] = {}
+    found_any = False
+    for key in array_keys:
+        m = re.search(rf'"{re.escape(key)}"\s*:\s*\[', raw)
+        if not m:
+            continue
+        pos = m.end()
+        items: list = []
+        n = len(raw)
+        while pos < n:
+            while pos < n and raw[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= n or raw[pos] == "]":
+                break
+            try:
+                obj, next_pos = decoder.raw_decode(raw, pos)
+                items.append(obj)
+                pos = next_pos
+            except json.JSONDecodeError:
+                break
+        if items:
+            salvaged[key] = items
+            found_any = True
+    return salvaged if found_any else None
+
+
 def call_claude(client, system_prompt: str, user_prompt: str, label: str, max_retries: int = 3):
     delay = 30
+    last_truncated_raw: str | None = None
     for attempt in range(1, max_retries + 1):
         model_id = getattr(client, "_model", DEFAULT_MODEL)
         try:
             with client.messages.stream(
                 model=model_id,
-                max_tokens=8000,
+                max_tokens=MAX_OUTPUT_TOKENS,
                 system=system_prompt,
                 messages=[{"role": "user", "content": user_prompt}],
             ) as stream:
@@ -183,11 +257,26 @@ def call_claude(client, system_prompt: str, user_prompt: str, label: str, max_re
         try:
             return json.loads(raw)
         except json.JSONDecodeError as e:
-            print(f"    [WARN] Invalid JSON ({label}) attempt {attempt}/{max_retries}: {e}")
+            stop_note = f" [stop_reason={response.stop_reason}]" if response.stop_reason else ""
+            print(f"    [WARN] Invalid JSON ({label}) attempt {attempt}/{max_retries}{stop_note}: {e}")
+            last_truncated_raw = raw
+            if response.stop_reason == "max_tokens":
+                salvaged = _salvage_truncated_json(raw, ("facts", "relationships"))
+                if salvaged:
+                    f_cnt = len(salvaged.get("facts") or [])
+                    r_cnt = len(salvaged.get("relationships") or [])
+                    print(f"    [SALVAGE] Recovered {f_cnt} facts and {r_cnt} relationships from truncated output ({label})")
+                    return salvaged
             if attempt < max_retries:
                 time.sleep(5)
                 continue
-            return None
+    if last_truncated_raw:
+        salvaged = _salvage_truncated_json(last_truncated_raw, ("facts", "relationships"))
+        if salvaged:
+            f_cnt = len(salvaged.get("facts") or [])
+            r_cnt = len(salvaged.get("relationships") or [])
+            print(f"    [SALVAGE] Recovered {f_cnt} facts and {r_cnt} relationships after retries ({label})")
+            return salvaged
     return None
 
 
@@ -244,9 +333,13 @@ def extract_facts(
     all_facts: list[dict] = []
     all_relationships: list[dict] = []
     rejected_other = 0
-    total = len(chunks)
-    for i, chunk in enumerate(chunks, start=1):
-        label = f"chunk {i}/{total} (p.{chunk.get('page_number')})"
+    work_chunks = split_oversized_chunks(chunks)
+    if len(work_chunks) > len(chunks):
+        print(f"  [knowledge-parser] Split {len(chunks)} oversized chunk(s) into {len(work_chunks)} manageable slices (<={MAX_CHUNK_CHARS} chars)")
+    total = len(work_chunks)
+    for i, chunk in enumerate(work_chunks, start=1):
+        sub = f".{chunk['_subpart']}" if chunk.get("_subpart") else ""
+        label = f"chunk {i}/{total} (p.{chunk.get('page_number')}{sub})"
         print(f"  [knowledge-parser] {label}")
         if reporter:
             reporter.progress({"stage": "extracting", "chunk": i, "totalChunks": total}, log_line=label)
@@ -281,7 +374,7 @@ def extract_facts(
 # on system_sources.ai_summary (migration 067) rather than recomputed on
 # every knowledge.jsonld request.
 
-MAX_SUMMARY_INPUT_CHARS = 8000
+MAX_SUMMARY_INPUT_CHARS = 24000
 
 
 def synthesize_document_summary(
