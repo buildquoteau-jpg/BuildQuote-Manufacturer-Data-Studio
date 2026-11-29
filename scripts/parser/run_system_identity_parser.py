@@ -201,6 +201,9 @@ def call_claude(client, system_prompt: str, user_prompt: str, label: str, max_re
                     print(f"    [RATE LIMIT] {label} attempt {attempt} — waiting {delay}s")
                     time.sleep(delay)
                     continue
+            if any(k in err.lower() for k in ("credit balance", "billing", "invalid x-api-key", "authentication_error", "401")):
+                print(f"    [FATAL API ERROR] ({label}): {e}")
+                raise RuntimeError(f"Anthropic API error: {e}")
             print(f"    [ERROR] API error ({label}): {e}")
             return None
 
