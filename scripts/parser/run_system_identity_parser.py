@@ -609,6 +609,7 @@ def build_plan(
         "manufacturer_id": manufacturer_id,
         "staged_system_id": staged_system_id,
         "source_document_id": source_document_id,
+        "system_name": system_name,
         "system_update": system_update,
         "profiles": profiles,
         "colours": colours,
@@ -617,12 +618,87 @@ def build_plan(
 
 
 def _dedupe_key(value: str | None) -> str:
-    """Aggressive normalization for cross-PDF dedupe (strips ™, ®, punctuation, extra spaces)."""
+    """Aggressive normalization for cross-PDF dedupe (strips ™, ®, punctuation, normalizes & -> and)."""
     if not value:
         return ""
     s = re.sub(r"[™®©]", "", str(value)).lower()
+    s = s.replace("&", " and ")
     s = re.sub(r"[^a-z0-9]+", " ", s).strip()
     return s
+
+
+# Generic workshop/power tools and PPE that are NOT purchasable manufacturer accessories
+_GENERIC_WORKSHOP_TOOLS = {
+    "jigsaw", "vacuum", "vacuum cleaner", "shop vac", "router", "cordless drill",
+    "drill", "power drill", "mitre saw", "miter saw", "drop saw", "circular saw",
+    "table saw", "hand saw", "handsaw", "saw", "impact driver", "driver",
+    "screwdriver", "tape measure", "measuring tape", "spirit level", "level",
+    "chalk line", "string line", "pencil", "carpenter pencil", "square",
+    "combination square", "speed square", "rubber mallet", "mallet", "hammer",
+    "safety glasses", "eye protection", "goggles", "dust mask", "respirator",
+    "p2 mask", "p2 respirator", "hearing protection", "ear muffs", "earmuffs",
+    "ear plugs", "gloves", "work gloves", "ppe", "broom", "stiff broom",
+    "bucket", "hose", "garden hose", "pressure washer", "brush", "soft brush",
+    "roller", "paint brush", "paintbrush", "rags", "cloth", "clamps", "clamp",
+    "spacer", "spacers", "extension cord", "ladder", "sawhorse", "sawhorses",
+}
+
+_PROSE_UMBRELLA_WORDS = {
+    "system", "fastener", "fasteners", "hidden", "clip", "clips", "screw",
+    "screws", "plug", "plugs", "colour", "color", "matched", "decking",
+    "stainless", "steel", "fixing", "fixings", "and", "or", "with", "the",
+    "equivalent", "bit", "cutting", "slot", "groove", "6mm",
+}
+
+
+def _is_generic_workshop_tool(name: str | None, sku: str | None) -> bool:
+    """Reject generic workshop/power tools & PPE (unless an explicit SKU is present)."""
+    if (sku or "").strip():
+        return False
+    key = _dedupe_key(name)
+    if not key:
+        return True
+    return key in _GENERIC_WORKSHOP_TOOLS
+
+
+def _is_vague_component_duplicate(
+    name: str | None,
+    sku: str | None,
+    sku_comp_token_sets: list[set[str]],
+    system_name: str = "",
+) -> bool:
+    """When SKU'd components already exist, drop blank-SKU vague prose mentions
+    like 'CONCEALoc clips', 'Cortex plugs', 'Cortex screws', 'Colour-matched plugs',
+    or '<System Name> fasteners' whose tokens are all generic umbrella words or
+    already covered by a SKU'd item.
+    NEVER drops any item that has its own SKU, and preserves brand-proprietary
+    specialty tools (e.g. 'Cortex Setting Tool', 'CONCEALoc Groove Cutting Router Bit')."""
+    if (sku or "").strip() or not sku_comp_token_sets:
+        return False
+    key = _dedupe_key(name)
+    if not key:
+        return True
+    tokens = set(key.split())
+    # Drop verbose prose variants like "... or equivalent 6mm slot cutting bit"
+    if "equivalent" in tokens:
+        return True
+    # Preserve named brand-proprietary tools (setting tool, router bit, drill bit, jig, etc.)
+    if tokens & {"tool", "jig", "gauge", "applicator"}:
+        return False
+    if "router" in tokens and "bit" in tokens:
+        return False
+    sys_tokens = set(_dedupe_key(system_name).split()) if system_name else set()
+    umbrella = _PROSE_UMBRELLA_WORDS | sys_tokens
+    # If every word in the name is a generic umbrella/fastener/system-name word, drop it
+    if tokens <= umbrella:
+        return True
+    # If every non-umbrella brand word appears inside an existing SKU'd component
+    # and the rest are generic fastener words (e.g. "concealoc clips", "cortex plugs",
+    # "concealoc hidden fastener system", "cortex stainless steel screw"), drop it.
+    non_generic = tokens - umbrella
+    if non_generic and any(non_generic <= sku_tokens for sku_tokens in sku_comp_token_sets):
+        return True
+    return False
 
 
 def insert_plan(supabase_url: str, headers: dict, plan: dict) -> dict:
@@ -701,10 +777,29 @@ def insert_plan(supabase_url: str, headers: dict, plan: dict) -> dict:
             if sc.get("sku"):
                 seen_comp_skus.add(_dedupe_key(sc["sku"]))
 
-    components_inserted = 0
+    sku_comp_token_sets: list[set[str]] = []
+    for sc in seen_comp_names.values():
+        if sc.get("sku") and sc.get("name"):
+            sku_comp_token_sets.append(set(_dedupe_key(sc["name"]).split()))
     for comp in plan["components"]:
+        if comp.get("sku") and comp.get("name"):
+            sku_comp_token_sets.append(set(_dedupe_key(comp["name"]).split()))
+
+    # Process SKU'd components first so blank-SKU prose duplicates get filtered against them
+    ordered_components = sorted(
+        plan["components"],
+        key=lambda x: (0 if (x.get("sku") or "").strip() else 1, x.get("sort_order", 0)),
+    )
+
+    components_inserted = 0
+    plan_sys_name = plan.get("system_name") or ""
+    for comp in ordered_components:
         comp_copy = dict(comp)
         role = comp_copy.pop("_role")
+        if _is_generic_workshop_tool(comp_copy.get("name"), comp_copy.get("sku")):
+            continue
+        if _is_vague_component_duplicate(comp_copy.get("name"), comp_copy.get("sku"), sku_comp_token_sets, plan_sys_name):
+            continue
         c_name = _dedupe_key(comp_copy.get("name"))
         c_sku = _dedupe_key(comp_copy.get("sku"))
         if c_sku and c_sku in seen_comp_skus:
@@ -719,6 +814,11 @@ def insert_plan(supabase_url: str, headers: dict, plan: dict) -> dict:
                     seen_comp_skus.add(c_sku)
                 except Exception:
                     pass
+            continue
+        # Also skip duplicate router bit phrasing ("... or equivalent 6mm slot cutting bit")
+        if not c_sku and "equivalent" in c_name and any(
+            ex_name and c_name.startswith(ex_name) for ex_name in seen_comp_names
+        ):
             continue
         if c_sku:
             seen_comp_skus.add(c_sku)

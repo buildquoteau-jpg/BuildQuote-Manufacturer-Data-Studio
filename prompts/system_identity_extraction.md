@@ -50,6 +50,12 @@ and range guides frequently cover multiple product lines in the same document
   - Builders buy individual lengths/pieces (`each`), even when manufacturers ship to hardware retailers in wholesale trade packs (e.g. 5 lengths per bundle).
   - ONLY use `pack`, `box`, `roll`, `carton`, `bag`, or `kit` as `uom` if the item is sold to the end-customer as that multi-unit pack **AND** you explicitly include the exact pack count or length inside `description` (e.g. `"5 lengths per pack"`, `"250 pieces per box"`, `"50 m per roll"`, `"100 clips per tub"`).
   - If the pack/box/roll quantity is NOT explicitly stated in the source — or if the item is an individual trim, strip, board, or length sold per piece — set `uom` to `"each"` (never leave a vague `"pack"` or `"box"` without its unit count in `description`).
+- **STRICT PROFILES & COMPONENTS QUALITY RULES (CRITICAL):**
+  - **Profiles (`profiles`):** Extract EVERY concrete dimensional/colour variant with its own SKU or dimensions (e.g. separate rows for each colour/length/edge SKU). NEVER extract generic section headings with no SKU and no dimensions (e.g. `"Grooved Boards"`, `"Square-edge Boards"`).
+  - **Components & Accessories (`components`):** Extract ONLY real, purchasable manufacturer accessories, fasteners, clips, plugs, trims, sealants, or **brand-proprietary specialty tools** (e.g. `"CONCEALoc™ Groove Cutting Router Bit"`, `"Cortex™ Setting Tool"`).
+    - **KEEP separate rows for colour-specific SKUs** (e.g. each colour's plugs or screw & plug kit has its own SKU — always extract every colour-specific SKU row!).
+    - **NEVER extract generic workshop/power tools or PPE** as components (e.g. `Mitre Saw`, `Cordless Drill`, `Jigsaw`, `Router`, `Circular Saw`, `Drop Saw`, `Impact Driver`, `Vacuum`, `Tape Measure`, `Spirit Level`, `Safety Glasses`, `Dust Mask`, `Respirator`, `Gloves`, `Pencil`, `Chalk Line`, `Hose`, `Broom`, `Bucket`). Those belong in installation knowledge, NOT the purchasable Components list.
+    - **NEVER extract vague prose umbrella phrases** when specific named/SKU'd items exist (e.g. do NOT add generic `"Cortex™ plugs"`, `"Cortex™ screws"`, `"CONCEALoc™ clips"`, `"CONCEALoc™ hidden fasteners"`, `"Colour-matched plugs"`, or `"TimberTech® decking fasteners"` alongside the actual SKU'd items).
 
 ## Decking & Construction Specification Checklist
 
