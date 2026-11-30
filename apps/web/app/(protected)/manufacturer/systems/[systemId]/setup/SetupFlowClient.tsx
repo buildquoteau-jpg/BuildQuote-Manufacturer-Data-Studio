@@ -232,12 +232,15 @@ export function SetupFlowClient({
           stopPolling()
           setPendingSlow(false)
           const anyError = relevant.some((j) => j.status === 'error')
-          setExtraction(anyError ? 'error' : 'done')
           if (anyError) {
+            setExtraction('error')
             setExtractionError(relevant.find((j) => j.status === 'error')?.errorMessage ?? 'One of the extraction jobs failed.')
+          } else {
+            setAlreadyExtracted(true)
+            setExtraction('done')
           }
-        } else if (pollAttempts.current > 150) {
-          // ~10 minutes — stop polling; Verify systems will show results once ready.
+        } else if (pollAttempts.current > 450) {
+          // ~30 minutes — stop polling; refresh or open Verify systems to check status.
           stopPolling()
         }
       } catch {
