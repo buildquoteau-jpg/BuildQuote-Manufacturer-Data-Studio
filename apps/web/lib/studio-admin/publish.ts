@@ -231,7 +231,15 @@ async function publishCatalogueSource(
   if (error || !doc) throw new Error(`Could not load source document: ${error?.message ?? 'not found'}`)
 
   if (doc.production_catalogue_source_id) {
-    return { productionSourceId: doc.production_catalogue_source_id, action: 'skipped' }
+    const { data: existingSrc } = await prod
+      .from('catalogue_sources')
+      .select('id')
+      .eq('id', doc.production_catalogue_source_id)
+      .maybeSingle()
+    if (existingSrc) {
+      return { productionSourceId: doc.production_catalogue_source_id, action: 'skipped' }
+    }
+    // Stale production_catalogue_source_id — fall through to create a fresh row.
   }
 
   if (dryRun) return { productionSourceId: '(new)', action: 'created' }
@@ -288,10 +296,20 @@ async function publishComponent(
 
   if (c.production_component_id) {
     if (!dryRun) {
-      const { error: updErr } = await prod.from('components').update(payload).eq('id', c.production_component_id)
+      const { data: updated, error: updErr } = await prod
+        .from('components')
+        .update(payload)
+        .eq('id', c.production_component_id)
+        .select('id')
+        .maybeSingle()
       if (updErr) throw new Error(`Could not update component "${c.name}": ${updErr.message}`)
+      if (updated) {
+        return { id: c.id, name: c.name, productionComponentId: updated.id, action: 'updated' }
+      }
+      // Stale production_component_id — fall through to adopt by SKU or insert.
+    } else {
+      return { id: c.id, name: c.name, productionComponentId: c.production_component_id, action: 'updated' }
     }
-    return { id: c.id, name: c.name, productionComponentId: c.production_component_id, action: 'updated' }
   }
 
   // No linked production row yet — before inserting, check whether one
@@ -445,21 +463,54 @@ export async function publishSystem(
 
     let productionSystemId = sys.production_system_id
     let systemAction: EntityAction = 'updated'
+    let systemSynced = false
 
     if (productionSystemId) {
       if (!dryRun) {
-        const { error: updErr } = await prod.from('systems').update(systemPayload).eq('id', productionSystemId)
+        const { data: updatedSys, error: updErr } = await prod
+          .from('systems')
+          .update(systemPayload)
+          .eq('id', productionSystemId)
+          .select('id')
+          .maybeSingle()
         if (updErr) throw new Error(`Could not update system: ${updErr.message}`)
+        if (updatedSys) {
+          systemSynced = true
+        }
+        // Stale production_system_id (row deleted from RFQ DB) — fall through
+        // to adopt by (manufacturer_id, slug) or create a fresh row so
+        // system_profiles/colours/components never fail with FK violations.
+      } else {
+        systemSynced = true
       }
-    } else if (dryRun) {
-      productionSystemId = '(new)'
-      systemAction = 'created'
-    } else {
-      const { data: created, error: insErr } = await prod.from('systems').insert(systemPayload).select('id').single()
-      if (insErr || !created) throw new Error(`Could not create system: ${insErr?.message}`)
-      productionSystemId = created.id
-      systemAction = 'created'
-      await ds.from('staged_systems').update({ production_system_id: created.id }).eq('id', systemId)
+    }
+
+    if (!systemSynced) {
+      const { data: existingSys } = await prod
+        .from('systems')
+        .select('id')
+        .eq('manufacturer_id', productionManufacturerId)
+        .eq('slug', slug)
+        .maybeSingle()
+
+      if (existingSys) {
+        if (!dryRun) {
+          const { error: updErr } = await prod.from('systems').update(systemPayload).eq('id', existingSys.id)
+          if (updErr) throw new Error(`Could not update system: ${updErr.message}`)
+          await ds.from('staged_systems').update({ production_system_id: existingSys.id }).eq('id', systemId)
+        }
+        productionSystemId = existingSys.id
+        systemAction = 'updated'
+      } else if (dryRun) {
+        productionSystemId = '(new)'
+        systemAction = 'created'
+      } else {
+        const { data: created, error: insErr } = await prod.from('systems').insert(systemPayload).select('id').single()
+        if (insErr || !created) throw new Error(`Could not create system: ${insErr?.message}`)
+        productionSystemId = created.id
+        systemAction = 'created'
+        await ds.from('staged_systems').update({ production_system_id: created.id }).eq('id', systemId)
+      }
     }
 
     // Best-effort, same reasoning as knowledge_url below: production `systems.deck_type`
@@ -562,11 +613,22 @@ async function publishProfiles(
     }
     if (p.production_profile_id) {
       if (!dryRun) {
-        const { error: e } = await prod.from('system_profiles').update(payload).eq('id', p.production_profile_id)
+        const { data: updated, error: e } = await prod
+          .from('system_profiles')
+          .update(payload)
+          .eq('id', p.production_profile_id)
+          .select('id')
+          .maybeSingle()
         if (e) throw new Error(`Could not update profile "${p.profile_name ?? p.name}": ${e.message}`)
+        if (updated) {
+          results.push({ id: p.id, action: 'updated' })
+          continue
+        }
+        // Stale production_profile_id — fall through to adopt or insert.
+      } else {
+        results.push({ id: p.id, action: 'updated' })
+        continue
       }
-      results.push({ id: p.id, action: 'updated' })
-      continue
     }
 
     // No linked production row yet — check for an existing one by
@@ -628,11 +690,22 @@ async function publishColours(
     }
     if (c.production_colour_id) {
       if (!dryRun) {
-        const { error: e } = await prod.from('system_colours').update(payload).eq('id', c.production_colour_id)
+        const { data: updated, error: e } = await prod
+          .from('system_colours')
+          .update(payload)
+          .eq('id', c.production_colour_id)
+          .select('id')
+          .maybeSingle()
         if (e) throw new Error(`Could not update colour "${c.colour_name}": ${e.message}`)
+        if (updated) {
+          results.push({ id: c.id, action: 'updated' })
+          continue
+        }
+        // Stale production_colour_id — fall through to adopt or insert.
+      } else {
+        results.push({ id: c.id, action: 'updated' })
+        continue
       }
-      results.push({ id: c.id, action: 'updated' })
-      continue
     }
 
     // No linked production row yet — check for an existing one by
