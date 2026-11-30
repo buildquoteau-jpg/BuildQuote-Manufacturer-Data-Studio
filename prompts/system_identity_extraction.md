@@ -42,7 +42,8 @@ and range guides frequently cover multiple product lines in the same document
   guess is not.
 - **Preserve the manufacturer's own wording** for descriptions, values, and
   quotes — do not paraphrase, summarise, or "improve" them.
-- **Always include `page_number` and a verbatim `quote`** supporting each
+- **Always include `page_number` and a concise verbatim `quote`** (8–20 words:
+  the exact phrase or table row — never copy whole paragraphs) supporting each
   profile, colour, component, and attribute.
 - If a profile/colour/component's identity is ambiguous, omit it rather than
   guess which variant it belongs to.

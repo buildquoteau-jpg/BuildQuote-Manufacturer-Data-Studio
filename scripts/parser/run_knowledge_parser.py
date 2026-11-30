@@ -74,8 +74,13 @@ VALID_RELATIONS = {
     "supersedes", "superseded_by", "substitute_for",
 }
 
-DEFAULT_MODEL = os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5"
+# Hybrid cost-optimised defaults:
+# - Sonnet for nuanced knowledge/limitations/relationships extraction (override via ANTHROPIC_KNOWLEDGE_MODEL / ANTHROPIC_MODEL)
+# - Haiku 4.5 for short 3-sentence document summaries (override via ANTHROPIC_SUMMARY_MODEL)
+DEFAULT_MODEL = os.environ.get("ANTHROPIC_KNOWLEDGE_MODEL") or os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5"
 FALLBACK_MODELS = ("claude-sonnet-5", "claude-sonnet-4-6")
+SUMMARY_MODEL = os.environ.get("ANTHROPIC_SUMMARY_MODEL") or "claude-haiku-4-5"
+SUMMARY_FALLBACK_MODELS = ("claude-haiku-4-5-20251001", "claude-sonnet-4-6")
 
 
 def _norm(s: str | None) -> str:
@@ -143,7 +148,8 @@ def sb_patch(supabase_url: str, headers: dict, table: str, params: str, data: di
 # batch/OpenAI dual-provider path isn't earned here.)
 
 MAX_OUTPUT_TOKENS = 16384
-MAX_CHUNK_CHARS = 7500
+MAX_CHUNK_CHARS = 12000
+MIN_CHUNK_CHARS = 120
 
 
 def split_oversized_chunks(chunks: list[dict], max_chars: int = MAX_CHUNK_CHARS) -> list[dict]:
@@ -215,26 +221,40 @@ def _salvage_truncated_json(raw: str, array_keys: tuple[str, ...]) -> dict | Non
     return salvaged if found_any else None
 
 
-def call_claude(client, system_prompt: str, user_prompt: str, label: str, max_retries: int = 3):
+def call_claude(
+    client,
+    system_prompt: str,
+    user_prompt: str,
+    label: str,
+    max_retries: int = 3,
+    model_override: str | None = None,
+    fallback_models: tuple[str, ...] | None = None,
+):
     delay = 30
     last_truncated_raw: str | None = None
+    # Ephemeral prompt caching gives 90% off repeated system-prompt tokens across chunks
+    cached_system = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
+    active_model = model_override or getattr(client, "_model", DEFAULT_MODEL)
+    fallbacks = fallback_models or FALLBACK_MODELS
     for attempt in range(1, max_retries + 1):
-        model_id = getattr(client, "_model", DEFAULT_MODEL)
+        model_id = active_model
         try:
             with client.messages.stream(
                 model=model_id,
                 max_tokens=MAX_OUTPUT_TOKENS,
-                system=system_prompt,
+                system=cached_system,
                 messages=[{"role": "user", "content": user_prompt}],
             ) as stream:
                 response = stream.get_final_message()
         except Exception as e:
             err = str(e)
             if "404" in err or "not_found" in err.lower():
-                next_model = next((m for m in FALLBACK_MODELS if m != model_id), None)
+                next_model = next((m for m in fallbacks if m != model_id), None)
                 if next_model:
                     print(f"    [MODEL FALLBACK] {model_id} unavailable — switching to {next_model}")
-                    client._model = next_model
+                    active_model = next_model
+                    if not model_override:
+                        client._model = next_model
                     continue
             if "429" in err or "rate limit" in err.lower():
                 if attempt < max_retries:
@@ -246,6 +266,17 @@ def call_claude(client, system_prompt: str, user_prompt: str, label: str, max_re
                 raise RuntimeError(f"Anthropic API error: {e}")
             print(f"    [ERROR] API error ({label}): {e}")
             return None
+
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            totals = getattr(client, "_usage_totals", None)
+            if totals is None:
+                totals = {"input": 0, "cache_create": 0, "cache_read": 0, "output": 0}
+                client._usage_totals = totals
+            totals["input"] += getattr(usage, "input_tokens", 0) or 0
+            totals["cache_create"] += getattr(usage, "cache_creation_input_tokens", 0) or 0
+            totals["cache_read"] += getattr(usage, "cache_read_input_tokens", 0) or 0
+            totals["output"] += getattr(usage, "output_tokens", 0) or 0
 
         if response.stop_reason == "refusal":
             print(f"    [ERROR] {label}: model refused")
@@ -333,7 +364,7 @@ def extract_facts(
     all_facts: list[dict] = []
     all_relationships: list[dict] = []
     rejected_other = 0
-    work_chunks = split_oversized_chunks(chunks)
+    work_chunks = [c for c in split_oversized_chunks(chunks) if len((c.get("raw_text") or "").strip()) >= MIN_CHUNK_CHARS]
     if len(work_chunks) > len(chunks):
         print(f"  [knowledge-parser] Split {len(chunks)} oversized chunk(s) into {len(work_chunks)} manageable slices (<={MAX_CHUNK_CHARS} chars)")
     total = len(work_chunks)
@@ -364,6 +395,13 @@ def extract_facts(
                 continue
             if rel.get("relation") in VALID_RELATIONS and (rel.get("target_name") or "").strip():
                 all_relationships.append(rel)
+    totals = getattr(client, "_usage_totals", None)
+    if totals:
+        print(
+            f"  [knowledge-parser] Model={getattr(client, '_model', DEFAULT_MODEL)} tokens: "
+            f"in={totals['input']:,} cache_create={totals['cache_create']:,} "
+            f"cache_read={totals['cache_read']:,} out={totals['output']:,}"
+        )
     return all_facts, all_relationships, rejected_other
 
 
@@ -374,7 +412,7 @@ def extract_facts(
 # on system_sources.ai_summary (migration 067) rather than recomputed on
 # every knowledge.jsonld request.
 
-MAX_SUMMARY_INPUT_CHARS = 24000
+MAX_SUMMARY_INPUT_CHARS = 12000
 
 
 def synthesize_document_summary(
@@ -384,18 +422,22 @@ def synthesize_document_summary(
         return None
     system_prompt = SUMMARY_PROMPT_PATH.read_text(encoding="utf-8")
 
-    excerpt = ""
-    for chunk in chunks:
-        text = chunk.get("raw_text") or ""
-        if not text:
-            continue
-        remaining = MAX_SUMMARY_INPUT_CHARS - len(excerpt)
-        if remaining <= 0:
-            break
-        excerpt += (("\n\n" if excerpt else "") + text[:remaining])
-
-    if not excerpt.strip():
+    full_text = "\n\n".join((c.get("raw_text") or "").strip() for c in chunks if (c.get("raw_text") or "").strip())
+    if not full_text:
         return None
+    if len(full_text) <= MAX_SUMMARY_INPUT_CHARS:
+        excerpt = full_text
+    else:
+        # Sample start, middle, and end evenly so long manuals are summarized holistically
+        part = MAX_SUMMARY_INPUT_CHARS // 3
+        mid_start = max(part, (len(full_text) - part) // 2)
+        excerpt = (
+            full_text[:part]
+            + "\n\n[...middle section...]\n\n"
+            + full_text[mid_start:mid_start + part]
+            + "\n\n[...final section...]\n\n"
+            + full_text[-part:]
+        )
 
     user_prompt = (
         f"Manufacturer: {manufacturer_name}\n"
@@ -405,11 +447,18 @@ def synthesize_document_summary(
         f"Summarise what this document covers for this product per the system prompt. Return JSON only."
     )
 
-    print("  [knowledge-parser] Synthesizing document summary")
+    print(f"  [knowledge-parser] Synthesizing document summary ({SUMMARY_MODEL})")
     if reporter:
         reporter.progress({"stage": "summarizing"}, log_line="Synthesizing document summary")
 
-    result = call_claude(client, system_prompt, user_prompt, "document summary")
+    result = call_claude(
+        client,
+        system_prompt,
+        user_prompt,
+        "document summary",
+        model_override=SUMMARY_MODEL,
+        fallback_models=SUMMARY_FALLBACK_MODELS,
+    )
     if not result or not result.get("summary"):
         return None
     return {"summary": result["summary"], "topics": result.get("topics") or []}

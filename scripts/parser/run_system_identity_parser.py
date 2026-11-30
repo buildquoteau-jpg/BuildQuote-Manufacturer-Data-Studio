@@ -131,8 +131,10 @@ def sb_patch(supabase_url: str, headers: dict, table: str, match: str, fields: d
 
 # ── Claude call (identical shape to run_knowledge_parser.py's call_claude) ─
 
-DEFAULT_MODEL = os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5"
-FALLBACK_MODELS = ("claude-sonnet-5", "claude-sonnet-4-6")
+# Hybrid cost-optimised default: Haiku 4.5 for structured identity/SKU/table extraction
+# (~3x cheaper than Sonnet with prompt caching). Override anytime via ANTHROPIC_IDENTITY_MODEL.
+DEFAULT_MODEL = os.environ.get("ANTHROPIC_IDENTITY_MODEL") or "claude-haiku-4-5"
+FALLBACK_MODELS = ("claude-haiku-4-5-20251001", "claude-sonnet-4-6")
 
 PACK_UOMS = {"pack", "box", "roll", "carton", "bag", "kit", "tub", "bucket", "bundle"}
 _PACK_COUNT_RE = re.compile(
@@ -177,7 +179,8 @@ def _enforce_uom_rule(
 
 
 MAX_OUTPUT_TOKENS = 16384
-MAX_CHUNK_CHARS = 7500
+MAX_CHUNK_CHARS = 12000
+MIN_CHUNK_CHARS = 120
 
 
 def split_oversized_chunks(chunks: list[dict], max_chars: int = MAX_CHUNK_CHARS) -> list[dict]:
@@ -260,13 +263,15 @@ def _salvage_truncated_identity_json(raw: str) -> dict | None:
 def call_claude(client, system_prompt: str, user_prompt: str, label: str, max_retries: int = 3):
     delay = 30
     last_truncated_raw: str | None = None
+    # Ephemeral prompt caching gives 90% off repeated system-prompt tokens across chunks
+    cached_system = [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}]
     for attempt in range(1, max_retries + 1):
         model_id = getattr(client, "_model", DEFAULT_MODEL)
         try:
             with client.messages.stream(
                 model=model_id,
                 max_tokens=MAX_OUTPUT_TOKENS,
-                system=system_prompt,
+                system=cached_system,
                 messages=[{"role": "user", "content": user_prompt}],
             ) as stream:
                 response = stream.get_final_message()
@@ -288,6 +293,17 @@ def call_claude(client, system_prompt: str, user_prompt: str, label: str, max_re
                 raise RuntimeError(f"Anthropic API error: {e}")
             print(f"    [ERROR] API error ({label}): {e}")
             return None
+
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            totals = getattr(client, "_usage_totals", None)
+            if totals is None:
+                totals = {"input": 0, "cache_create": 0, "cache_read": 0, "output": 0}
+                client._usage_totals = totals
+            totals["input"] += getattr(usage, "input_tokens", 0) or 0
+            totals["cache_create"] += getattr(usage, "cache_creation_input_tokens", 0) or 0
+            totals["cache_read"] += getattr(usage, "cache_read_input_tokens", 0) or 0
+            totals["output"] += getattr(usage, "output_tokens", 0) or 0
 
         if response.stop_reason == "refusal":
             print(f"    [ERROR] {label}: model refused")
@@ -363,7 +379,7 @@ def extract_identity(
 ) -> list[dict]:
     system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
     results: list[dict] = []
-    work_chunks = split_oversized_chunks(chunks)
+    work_chunks = [c for c in split_oversized_chunks(chunks) if len((c.get("raw_text") or "").strip()) >= MIN_CHUNK_CHARS]
     if len(work_chunks) > len(chunks):
         print(f"  [identity-parser] Split {len(chunks)} oversized chunk(s) into {len(work_chunks)} manageable slices (<={MAX_CHUNK_CHARS} chars)")
     total = len(work_chunks)
@@ -382,6 +398,13 @@ def extract_identity(
         )
         if result:
             results.append(result)
+    totals = getattr(client, "_usage_totals", None)
+    if totals:
+        print(
+            f"  [identity-parser] Model={getattr(client, '_model', DEFAULT_MODEL)} tokens: "
+            f"in={totals['input']:,} cache_create={totals['cache_create']:,} "
+            f"cache_read={totals['cache_read']:,} out={totals['output']:,}"
+        )
     return results
 
 

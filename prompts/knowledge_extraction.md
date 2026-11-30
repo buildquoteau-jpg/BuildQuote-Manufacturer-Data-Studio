@@ -37,10 +37,15 @@ Installation Guide or Technical Manual covering multiple product lines.
   negative constraint, or compatibility claim from context, industry
   convention, or a similar product.** Every claim must be stated verbatim.
 - **Every fact and relationship must carry evidence**: the exact `page_number`
-  from the chunk metadata, and a **verbatim `quote`** (the actual sentence or
-  table row) — not a paraphrase.
+  from the chunk metadata, and a **concise verbatim `quote`** (10–25 words: the
+  exact key phrase, clause, or table row — never copy entire multi-sentence
+  paragraphs).
 - **Preserve the manufacturer's own wording** in `quote`. Do not clean it up,
   summarise it, or correct grammar.
+- **No filler or near-duplicate restatements:** Emit each distinct technical
+  rule, constraint, or warranty clause ONCE per chunk — do not split one rule
+  into 3 overlapping facts, and skip generic marketing slogans or copyright
+  footers.
 - If you are uncertain whether something qualifies or which product it covers,
   set `"uncertain": true` and explain why in `note`.
 

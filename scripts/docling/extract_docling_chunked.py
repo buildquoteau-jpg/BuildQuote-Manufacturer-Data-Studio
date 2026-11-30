@@ -49,12 +49,16 @@ def split_pdf_chunk(input_path: Path, start: int, end: int, out_path: Path):
     new_doc.close()
 
 
-def _page_needs_vision_fallback(page_md: str) -> bool:
+def _page_needs_vision_fallback(
+    page_md: str,
+    page_no: int = 1,
+    has_native_text_in_chunk: bool = True,
+) -> bool:
     """Detect scanned/graphic spec pages or mangled multi-column tables where
-    pymupdf4llm drops column alignment (e.g. 'Col1'/'Col2' synthetic headers)."""
+    pymupdf4llm drops column alignment (e.g. 'Col1'/'Col2' synthetic headers).
+    Avoids wasting Vision tokens on decorative photo cover/divider pages in
+    text-native brochures."""
     stripped = (page_md or "").strip()
-    if len(stripped) < 150:
-        return True
     # pymupdf4llm emits '|Col1|Col2|...' when it cannot detect real column headers
     if re.search(r"\|\s*Col\d+\s*\|", stripped):
         return True
@@ -62,12 +66,19 @@ def _page_needs_vision_fallback(page_md: str) -> bool:
     broken_rows = len(re.findall(r"(\|\s*){4,}", stripped))
     if broken_rows >= 4:
         return True
+    # Only fall back to Vision on low-text pages when the chunk itself looks
+    # scanned (no native text pages) — skip decorative cover/photo pages in
+    # normal text-native brochures.
+    if not has_native_text_in_chunk and len(stripped) < 150:
+        return True
+    if page_no > 1 and len(stripped) < 40 and not has_native_text_in_chunk:
+        return True
     return False
 
 
 def _vision_transcribe_page(input_path: Path, page_index_0: int, page_no: int) -> str | None:
-    """Render one complex/scanned PDF page at 150 DPI via PyMuPDF (fitz) and
-    transcribe tables & specs into clean Markdown via Claude Vision. Fails soft."""
+    """Render one complex/scanned PDF page at 120 DPI JPEG via PyMuPDF (fitz) and
+    transcribe tables & specs into clean Markdown via Claude Haiku Vision. Fails soft."""
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key or os.environ.get("ENABLE_VISION_TABLE_FALLBACK", "1").lower() in ("0", "false", "no"):
         return None
@@ -78,17 +89,16 @@ def _vision_transcribe_page(input_path: Path, page_index_0: int, page_no: int) -
 
         doc = fitz.open(str(input_path))
         page = doc.load_page(page_index_0)
-        # Skip blank or purely decorative full-bleed photo pages with no text at all
-        # unless there is at least some graphic/vector structure; cap DPI at 150 to keep RAM low.
-        pix = page.get_pixmap(dpi=150)
-        png_bytes = pix.tobytes("png")
+        # 120 DPI JPEG keeps table text crisp at ~4x smaller image payload than 150 DPI PNG
+        pix = page.get_pixmap(dpi=120)
+        img_bytes = pix.tobytes("jpeg", jpg_quality=82)
         doc.close()
-        if not png_bytes or len(png_bytes) > 4_500_000:
+        if not img_bytes or len(img_bytes) > 4_500_000:
             return None
 
-        b64 = base64.standard_b64encode(png_bytes).decode("ascii")
+        b64 = base64.standard_b64encode(img_bytes).decode("ascii")
         client = anthropic.Anthropic(api_key=api_key)
-        model_id = os.environ.get("ANTHROPIC_MODEL") or "claude-sonnet-5-5"
+        model_id = os.environ.get("ANTHROPIC_VISION_MODEL") or "claude-haiku-4-5"
         prompt = (
             f"Transcribe page {page_no} of this construction product document into clean GitHub-Flavoured Markdown.\n"
             "Rules:\n"
@@ -97,7 +107,11 @@ def _vision_transcribe_page(input_path: Path, page_index_0: int, page_no: int) -
             "3. If this page is purely decorative photography with no technical text or specs, reply with exactly: [DECORATIVE_IMAGE_PAGE]\n"
             "4. Output Markdown only — no preamble or commentary."
         )
-        for attempt_model in (model_id, "claude-sonnet-5", "claude-sonnet-4-6"):
+        candidates = []
+        for m in (model_id, "claude-haiku-4-5-20251001", "claude-sonnet-4-6"):
+            if m and m not in candidates:
+                candidates.append(m)
+        for attempt_model in candidates:
             try:
                 resp = client.messages.create(
                     model=attempt_model,
@@ -107,7 +121,7 @@ def _vision_transcribe_page(input_path: Path, page_index_0: int, page_no: int) -
                         "content": [
                             {
                                 "type": "image",
-                                "source": {"type": "base64", "media_type": "image/png", "data": b64},
+                                "source": {"type": "base64", "media_type": "image/jpeg", "data": b64},
                             },
                             {"type": "text", "text": prompt},
                         ],
@@ -118,7 +132,7 @@ def _vision_transcribe_page(input_path: Path, page_index_0: int, page_no: int) -
                     return None
                 return text
             except Exception as e:
-                if ("404" in str(e) or "not_found" in str(e).lower()) and attempt_model != "claude-sonnet-4-6":
+                if ("404" in str(e) or "not_found" in str(e).lower()) and attempt_model != candidates[-1]:
                     continue
                 raise
     except Exception as e:
@@ -135,12 +149,9 @@ def run_chunk_pymupdf(input_path: Path, page_start: int, page_end: int, out_dir:
     print(f"\n[chunked] Extracting chunk {chunk_no} (pages {page_start}-{page_end}) via pymupdf4llm")
     page_indices = list(range(page_start - 1, page_end))
 
-    # Extract page-by-page so we can detect & upgrade individual broken table pages
-    # without re-processing clean text pages.
-    page_mds: list[str] = []
-    vision_used = 0
-    max_vision_per_chunk = int(os.environ.get("MAX_VISION_PAGES_PER_CHUNK", "4"))
-
+    # First pass: extract native markdown for every page in this chunk so we know
+    # whether the document is text-native vs scanned before invoking Vision.
+    raw_pages: list[tuple[int, int, str]] = []
     for idx in page_indices:
         page_no = idx + 1
         raw_page = pymupdf4llm.to_markdown(str(input_path), pages=[idx])
@@ -148,9 +159,18 @@ def run_chunk_pymupdf(input_path: Path, page_start: int, page_end: int, out_dir:
             page_md = "\n\n".join(str(x.get("text", x) if isinstance(x, dict) else x) for x in raw_page)
         else:
             page_md = str(raw_page or "")
-        page_md = page_md.strip()
+        raw_pages.append((idx, page_no, page_md.strip()))
 
-        if vision_used < max_vision_per_chunk and _page_needs_vision_fallback(page_md):
+    has_native_text_in_chunk = any(len(md) >= 250 for _, _, md in raw_pages)
+
+    page_mds: list[str] = []
+    vision_used = 0
+    max_vision_per_chunk = int(os.environ.get("MAX_VISION_PAGES_PER_CHUNK", "4"))
+
+    for idx, page_no, page_md in raw_pages:
+        if vision_used < max_vision_per_chunk and _page_needs_vision_fallback(
+            page_md, page_no=page_no, has_native_text_in_chunk=has_native_text_in_chunk,
+        ):
             transcribed = _vision_transcribe_page(input_path, idx, page_no)
             if transcribed:
                 print(f"  [vision-fallback] Upgraded p.{page_no} ({len(page_md)} -> {len(transcribed)} chars)")
