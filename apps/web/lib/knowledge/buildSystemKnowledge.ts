@@ -918,8 +918,10 @@ export function buildFromCanonical(bundle: CanonicalSystemBundle): KnowledgeObje
       ...(p.supplier_pack_qty != null ? { 'bq:supplierPack': { quantity: p.supplier_pack_qty, unit: p.supplier_pack_uom ?? undefined } } : {}),
     })),
     ...(() => {
-      const byRole: Record<string, unknown[]> = { required: [], optional: [], accessory: [] }
+      const byRole: Record<'required' | 'optional' | 'accessory', unknown[]> = { required: [], optional: [], accessory: [] }
       for (const c of bundle.components) {
+        const roleKey: 'required' | 'optional' | 'accessory' =
+          c.role === 'required' ? 'required' : c.role === 'optional' ? 'optional' : 'accessory'
         const node = {
           '@type': ['bq:Component', 'Product'],
           '@id': `#comp-${c.id}`,
@@ -928,14 +930,14 @@ export function buildFromCanonical(bundle: CanonicalSystemBundle): KnowledgeObje
           ...(c.description ? { description: c.description } : {}),
           ...(c.category ? { category: c.category } : {}),
           ...(c.uom ? { 'bq:sellUnit': c.uom } : {}),
-          'bq:componentRole': c.role,
+          'bq:componentRole': c.role || 'accessory',
         }
-        ;(byRole[c.role] ?? (byRole[c.role] = [])).push(node)
+        byRole[roleKey].push(node)
       }
       return {
-        ...(byRole.required?.length ? { 'bq:requires': byRole.required } : {}),
-        ...(byRole.optional?.length ? { 'bq:optionalComponent': byRole.optional } : {}),
-        ...(byRole.accessory?.length ? { 'bq:accessory': byRole.accessory } : {}),
+        ...(byRole.required.length ? { 'bq:requires': byRole.required } : {}),
+        ...(byRole.optional.length ? { 'bq:optionalComponent': byRole.optional } : {}),
+        ...(byRole.accessory.length ? { 'bq:accessory': byRole.accessory } : {}),
       }
     })(),
     'bq:finishOption': bundle.colours.map((c) => ({
