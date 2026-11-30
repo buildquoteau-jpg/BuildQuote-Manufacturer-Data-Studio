@@ -56,24 +56,63 @@ export default async function SystemsListPage() {
 
   const { manufacturer, systems } = result
 
-  // Documents-linked-per-system count (system_sources, migration 051).
-  // Degrades to an empty map — every row just shows 0 documents — rather
-  // than breaking the page, same convention as every other pre-051 guard.
+  // Documents-linked-per-system count (system_sources, migration 051) +
+  // latest extraction job timestamps/in-flight state (pipeline_jobs).
+  // Both degrade gracefully so pre-migration environments never break.
   const documentCounts = new Map<string, number>()
+  const lastExtractedMap = new Map<string, string>()
+  const extractingSystems = new Set<string>()
   try {
     const supabase = createStudioServerClient()
-    const { data, error } = await supabase
-      .from('system_sources')
-      .select('staged_system_id')
-      .eq('manufacturer_id', ctx.manufacturerId)
-    if (!error) {
-      for (const row of (data ?? []) as { staged_system_id: string | null }[]) {
+    const [sourcesRes, jobsRes] = await Promise.all([
+      supabase
+        .from('system_sources')
+        .select('staged_system_id')
+        .eq('manufacturer_id', ctx.manufacturerId),
+      supabase
+        .from('pipeline_jobs')
+        .select('status, job_type, payload, completed_at, created_at, started_at, heartbeat_at')
+        .eq('manufacturer_id', ctx.manufacturerId)
+        .in('job_type', ['docling', 'system_identity_parser', 'knowledge_parser'])
+        .order('created_at', { ascending: false })
+        .limit(200),
+    ])
+    if (!sourcesRes.error) {
+      for (const row of (sourcesRes.data ?? []) as { staged_system_id: string | null }[]) {
         if (!row.staged_system_id) continue
         documentCounts.set(row.staged_system_id, (documentCounts.get(row.staged_system_id) ?? 0) + 1)
       }
     }
+    if (!jobsRes.error) {
+      const staleCutoffMs = Date.now() - 15 * 60 * 1000
+      for (const job of (jobsRes.data ?? []) as {
+        status: string
+        job_type: string
+        payload: Record<string, unknown> | null
+        completed_at: string | null
+        created_at: string
+        started_at?: string | null
+        heartbeat_at?: string | null
+      }[]) {
+        const sid = typeof job.payload?.staged_system_id === 'string' ? job.payload.staged_system_id : null
+        if (!sid) continue
+        if (job.status === 'pending') {
+          extractingSystems.add(sid)
+        } else if (job.status === 'running') {
+          const beat = job.heartbeat_at ?? job.started_at ?? job.created_at
+          if (!beat || Date.parse(beat) >= staleCutoffMs) {
+            extractingSystems.add(sid)
+          }
+        } else if (job.status === 'done' && job.completed_at) {
+          const prev = lastExtractedMap.get(sid)
+          if (!prev || job.completed_at > prev) {
+            lastExtractedMap.set(sid, job.completed_at)
+          }
+        }
+      }
+    }
   } catch {
-    /* system_sources not available yet — every row shows 0 documents */
+    /* optional tables not available yet */
   }
 
   const rows: SystemRow[] = systems.map((s) => {
@@ -83,13 +122,27 @@ export default async function SystemsListPage() {
     const hasStructuredData =
       s.profiles.length > 0 || s.colours.length > 0 || s.components.length > 0 ||
       (s.custom_technical_attributes?.length ?? 0) > 0
+    const lastExtractedAt = lastExtractedMap.get(s.id) ?? null
+    // Pick the most recent action timestamp between staged_systems.updated_at and last completed extraction
+    const lastUpdatedAt =
+      lastExtractedAt && (!s.updated_at || lastExtractedAt > s.updated_at)
+        ? lastExtractedAt
+        : (s.updated_at ?? null)
+    const isExtracting = extractingSystems.has(s.id)
     return {
       id: s.id,
       name: s.name,
       photosCount,
       linksCount,
       documentsCount,
-      setupStatus: setupStatus({ photosCount, linksCount, documentsCount, hasStructuredData }),
+      setupStatus: isExtracting
+        ? 'extracting'
+        : setupStatus({ photosCount, linksCount, documentsCount, hasStructuredData }),
+      lastUpdatedAt,
+      lastExtractedAt,
+      lastPublishedAt: s.last_published_at ?? null,
+      publishedVersion: s.published_version ?? null,
+      publishStatus: s.publish_status ?? null,
     }
   })
 
