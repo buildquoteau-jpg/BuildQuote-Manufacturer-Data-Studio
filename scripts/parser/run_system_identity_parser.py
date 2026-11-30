@@ -573,7 +573,7 @@ def build_plan(
             "staged_system_id": staged_system_id,
             "colour_name": c["colour_name"],
             "sku_suffix": c.get("sku_suffix"),
-            "is_stocked": c.get("is_stocked"),
+            "is_stocked": True if c.get("is_stocked") is None else bool(c.get("is_stocked")),
             "sort_order": i,
         }
         for i, c in enumerate(merged["colours"]) if c.get("colour_name")
@@ -642,10 +642,20 @@ def insert_plan(supabase_url: str, headers: dict, plan: dict) -> dict:
     seen_prof_names = {_dedupe_key(r.get("profile_name")) for r in existing_profiles if r.get("profile_name")}
     seen_prof_codes = {_dedupe_key(r.get("product_code")) for r in existing_profiles if r.get("product_code")}
 
+    has_real_profiles = any(
+        r.get("product_code") for r in existing_profiles
+    ) or any(
+        p.get("product_code") or p.get("length_mm") or p.get("width_mm") or p.get("dimensions")
+        for p in plan["profiles"]
+    )
+
     new_profiles = []
     for p in plan["profiles"]:
         p_name = _dedupe_key(p.get("profile_name"))
         p_code = _dedupe_key(p.get("product_code"))
+        has_dims = any(p.get(k) for k in ("length_mm", "width_mm", "height_mm", "thickness_mm", "dimensions"))
+        if has_real_profiles and not p_code and not has_dims:
+            continue
         if (p_code and p_code in seen_prof_codes) or (p_name and p_name in seen_prof_names):
             continue
         if p_code:
@@ -664,25 +674,30 @@ def insert_plan(supabase_url: str, headers: dict, plan: dict) -> dict:
     new_colours = []
     for c in plan["colours"]:
         c_key = _dedupe_key(c.get("colour_name"))
-        if c_key and c_key in seen_colours:
+        if not c_key:
             continue
-        if c_key:
-            seen_colours.add(c_key)
-        new_colours.append(c)
+        # Avoid duplicating e.g. "Vintage Collection Weathered Teak" when "Weathered Teak" already exists
+        if any(c_key == ex or c_key.endswith(" " + ex) or ex.endswith(" " + c_key) for ex in seen_colours):
+            continue
+        seen_colours.add(c_key)
+        c_row = dict(c)
+        if c_row.get("is_stocked") is None:
+            c_row["is_stocked"] = True
+        new_colours.append(c_row)
     if new_colours:
         sb_post(supabase_url, headers, "staged_system_colours", new_colours)
 
     existing_comp_links = sb_get(
         supabase_url, headers, "staged_system_components",
-        f"staged_system_id=eq.{staged_system_id}&select=staged_components(name,sku)",
+        f"staged_system_id=eq.{staged_system_id}&select=staged_components(id,name,sku)",
     )
-    seen_comp_names: set[str] = set()
+    seen_comp_names: dict[str, dict] = {}
     seen_comp_skus: set[str] = set()
     for link in existing_comp_links:
         sc = link.get("staged_components")
         if isinstance(sc, dict):
             if sc.get("name"):
-                seen_comp_names.add(_dedupe_key(sc["name"]))
+                seen_comp_names[_dedupe_key(sc["name"])] = sc
             if sc.get("sku"):
                 seen_comp_skus.add(_dedupe_key(sc["sku"]))
 
@@ -692,12 +707,23 @@ def insert_plan(supabase_url: str, headers: dict, plan: dict) -> dict:
         role = comp_copy.pop("_role")
         c_name = _dedupe_key(comp_copy.get("name"))
         c_sku = _dedupe_key(comp_copy.get("sku"))
-        if (c_sku and c_sku in seen_comp_skus) or (c_name and c_name in seen_comp_names):
+        if c_sku and c_sku in seen_comp_skus:
+            continue
+        if c_name and c_name in seen_comp_names:
+            existing_sc = seen_comp_names[c_name]
+            # Backfill missing SKU onto existing component instead of skipping it
+            if c_sku and not existing_sc.get("sku") and existing_sc.get("id"):
+                try:
+                    sb_patch(supabase_url, headers, "staged_components", f"id=eq.{existing_sc['id']}", {"sku": comp_copy["sku"]})
+                    existing_sc["sku"] = comp_copy["sku"]
+                    seen_comp_skus.add(c_sku)
+                except Exception:
+                    pass
             continue
         if c_sku:
             seen_comp_skus.add(c_sku)
         if c_name:
-            seen_comp_names.add(c_name)
+            seen_comp_names[c_name] = comp_copy
         rows = sb_post(supabase_url, headers, "staged_components", [comp_copy])
         if not rows:
             continue

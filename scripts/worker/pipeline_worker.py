@@ -175,19 +175,41 @@ def claim_job() -> dict | None:
     claim_filter = "status=eq.pending"
 
     if job is None and _HEARTBEAT_SUPPORTED:
-        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=LEASE_TIMEOUT_MIN)).isoformat()
+        # Use Z suffix (never +00:00) so PostgREST query params don't decode '+' as a space
+        now_utc = datetime.now(timezone.utc)
+        cutoff = (now_utc - timedelta(minutes=LEASE_TIMEOUT_MIN)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        abandon_cutoff = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
             stale = sb_get(
                 "pipeline_jobs",
-                f"status=eq.running&heartbeat_at=lt.{cutoff}&order=heartbeat_at.asc&limit=1&select=*",
+                f"status=eq.running&or=(heartbeat_at.lt.{cutoff},and(heartbeat_at.is.null,started_at.lt.{cutoff}))&order=started_at.asc&limit=5&select=*",
             )
-        except Exception:
-            stale = []  # heartbeat_at not live yet (migration 059)
-        if stale:
-            job = stale[0]
+        except Exception as e:
+            print(f"[worker] warning: stale job check failed: {e}")
+            stale = []
+        for candidate in stale:
+            last_beat = candidate.get("heartbeat_at") or candidate.get("started_at") or candidate.get("created_at") or ""
+            # Jobs abandoned >2h ago (e.g. worker container redeployed overnight) should be
+            # cleanly expired to 'error' instead of clogging the queue or re-running stale work.
+            if last_beat and last_beat < abandon_cutoff:
+                print(f"[worker] Expiring abandoned job {candidate['id']} (last heartbeat {last_beat})")
+                try:
+                    job_patch(
+                        f"id=eq.{candidate['id']}&status=eq.running",
+                        {
+                            "status": "error",
+                            "completed_at": _now_iso(),
+                            "error_message": "Timed out — worker restarted before job completed.",
+                        },
+                    )
+                except Exception:
+                    pass
+                continue
+            job = candidate
             claim_filter = "status=eq.running"
             print(f"[worker] Reclaiming stalled job {job['id']} — no heartbeat for over "
                   f"{LEASE_TIMEOUT_MIN} min, previous worker presumed dead")
+            break
 
     if job is None:
         return None

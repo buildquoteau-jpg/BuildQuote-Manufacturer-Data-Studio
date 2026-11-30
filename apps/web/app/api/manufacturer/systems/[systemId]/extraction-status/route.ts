@@ -50,7 +50,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ syst
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
   const { data: jobs, error } = await supabase
     .from('pipeline_jobs')
-    .select('id, job_type, status, error_message, progress, payload, result, created_at, completed_at')
+    .select('id, job_type, status, error_message, progress, payload, result, created_at, started_at, heartbeat_at, completed_at')
     .eq('manufacturer_id', manufacturerId)
     .filter('payload->>staged_system_id', 'eq', systemId)
     .gte('created_at', since)
@@ -73,11 +73,43 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ syst
     payload: Record<string, unknown> | null
     result: Record<string, unknown> | null
     created_at: string
+    started_at?: string | null
+    heartbeat_at?: string | null
     completed_at: string | null
   }
 
+  // Reap zombie 'running' jobs whose worker died >15 minutes ago so the Setup
+  // page never hangs forever on "Working…" after a Railway worker restart.
+  const staleThresholdMs = Date.now() - 15 * 60 * 1000
+  const rawJobs = (jobs ?? []) as RawJob[]
+  const zombieIds: string[] = []
+  for (const j of rawJobs) {
+    if (j.status !== 'running') continue
+    const lastBeat = j.heartbeat_at ?? j.started_at ?? j.created_at
+    if (lastBeat && Date.parse(lastBeat) < staleThresholdMs) {
+      zombieIds.push(j.id)
+      j.status = 'error'
+      j.error_message = j.error_message ?? 'Timed out — worker restarted before completion.'
+    }
+  }
+  if (zombieIds.length > 0) {
+    try {
+      await supabase
+        .from('pipeline_jobs')
+        .update({
+          status: 'error',
+          completed_at: new Date().toISOString(),
+          error_message: 'Timed out — worker restarted before completion.',
+        })
+        .in('id', zombieIds)
+        .eq('status', 'running')
+    } catch {
+      // Non-fatal
+    }
+  }
+
   return NextResponse.json({
-    jobs: ((jobs ?? []) as RawJob[]).map((j) => {
+    jobs: rawJobs.map((j) => {
       const chained = Array.isArray(j.result?.chainedJobIds)
         ? (j.result.chainedJobIds as unknown[]).filter((x): x is string => typeof x === 'string')
         : []

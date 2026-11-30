@@ -98,20 +98,51 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ sys
     .maybeSingle()
   const manufacturerName = (mfr as { name: string | null } | null)?.name ?? ''
 
-  // Guardrail: refuse if a job for this system is already pending/running —
-  // never a silent no-op (design doc's explicit requirement).
+  // Guardrail: refuse if a live job for this system is already pending/running —
+  // never a silent no-op (design doc's explicit requirement). First auto-expire
+  // any zombie 'running' jobs whose worker died >15 min ago so they never wedge
+  // the button with a permanent 409.
   const { data: inFlight, error: inFlightErr } = await supabase
     .from('pipeline_jobs')
-    .select('id, job_type, status')
+    .select('id, job_type, status, created_at, started_at, heartbeat_at')
     .eq('manufacturer_id', manufacturerId)
     .in('status', ['pending', 'running'])
     .filter('payload->>staged_system_id', 'eq', systemId)
-    .limit(1)
+    .limit(10)
 
   if (inFlightErr && /does not exist|42P01|42703/i.test(inFlightErr.message)) {
     return NextResponse.json({ error: 'Pipeline jobs table not available in this environment.' }, { status: 500 })
   }
-  if (inFlight && inFlight.length > 0) {
+  const staleCutoffMs = Date.now() - 15 * 60 * 1000
+  type InFlightRow = { id: string; job_type: string; status: string; created_at: string; started_at?: string | null; heartbeat_at?: string | null }
+  const activeInFlight: InFlightRow[] = []
+  const staleIds: string[] = []
+  for (const row of (inFlight ?? []) as InFlightRow[]) {
+    if (row.status === 'running') {
+      const lastBeat = row.heartbeat_at ?? row.started_at ?? row.created_at
+      if (lastBeat && Date.parse(lastBeat) < staleCutoffMs) {
+        staleIds.push(row.id)
+        continue
+      }
+    }
+    activeInFlight.push(row)
+  }
+  if (staleIds.length > 0) {
+    try {
+      await supabase
+        .from('pipeline_jobs')
+        .update({
+          status: 'error',
+          completed_at: new Date().toISOString(),
+          error_message: 'Timed out — worker restarted before completion.',
+        })
+        .in('id', staleIds)
+        .eq('status', 'running')
+    } catch {
+      // Non-fatal
+    }
+  }
+  if (activeInFlight.length > 0) {
     return NextResponse.json(
       { error: 'Extraction is already in progress for this system. Please wait for it to finish.' },
       { status: 409 },
