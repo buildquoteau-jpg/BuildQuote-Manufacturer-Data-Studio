@@ -25,6 +25,8 @@ type ExtractionState = 'idle' | 'starting' | 'running' | 'done' | 'error'
 type JobProgress = {
   totalPages?: number | null
   totalChunks?: number | null
+  chunk?: number | null
+  stage?: string
   completedChunks?: unknown[]
   currentChunk?: { startPage?: number; endPage?: number } | null
   currentStage?: string
@@ -59,6 +61,12 @@ function formatJobProgress(j: JobStatus): string {
       return `Reading pages ${cur.startPage}–${cur.endPage} of ${total}…`
     }
     if (total) return `Reading ${total} pages…`
+  }
+  if (j.progress?.stage === 'summarizing') {
+    return 'Finishing document summary…'
+  }
+  if (j.progress?.chunk && j.progress?.totalChunks) {
+    return `Reading section ${j.progress.chunk} of ${j.progress.totalChunks}…`
   }
   return 'Working…'
 }

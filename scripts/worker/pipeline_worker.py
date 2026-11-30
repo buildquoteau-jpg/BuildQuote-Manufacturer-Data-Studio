@@ -862,7 +862,8 @@ def handle_knowledge_parser(job: dict):
             continue
         log.append(line)
         if len(log) % 5 == 0:
-            update_progress(job_id, {"currentStage": "extracting"}, log)
+            # Preserve PipelineReporter's {stage, chunk, totalChunks} in `progress`
+            update_job(job_id, {"log_lines": log[-80:], "heartbeat_at": _now_iso()})
 
     proc.wait()
     if proc.returncode != 0:
@@ -945,7 +946,8 @@ def handle_system_identity_parser(job: dict):
             continue
         log.append(line)
         if len(log) % 5 == 0:
-            update_progress(job_id, {"currentStage": "extracting"}, log)
+            # Preserve PipelineReporter's {stage, chunk, totalChunks} in `progress`
+            update_job(job_id, {"log_lines": log[-80:], "heartbeat_at": _now_iso()})
 
     proc.wait()
     if proc.returncode != 0:
