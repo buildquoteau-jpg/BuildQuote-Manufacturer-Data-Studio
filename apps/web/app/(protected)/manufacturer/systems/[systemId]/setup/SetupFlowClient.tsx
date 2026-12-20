@@ -27,6 +27,7 @@ type JobProgress = {
   totalChunks?: number | null
   chunk?: number | null
   stage?: string
+  detail?: string
   completedChunks?: unknown[]
   currentChunk?: { startPage?: number; endPage?: number } | null
   currentStage?: string
@@ -48,12 +49,16 @@ const JOB_LABELS: Record<string, string> = {
   docling: 'Reading PDF documents',
   system_identity_parser: 'Extracting product specs, dimensions & variants',
   knowledge_parser: 'Building technical & installation knowledge',
+  duo_native_pdf: 'AI Duo: Native PDF extraction (Gemini) & audit (Claude)',
 }
 
 function formatJobProgress(j: JobStatus): string {
   if (j.status === 'done') return 'Complete'
   if (j.status === 'error') return 'Failed'
   if (j.status === 'pending') return 'Queued…'
+  if (j.jobType === 'duo_native_pdf' && j.progress?.detail) {
+    return j.progress.detail
+  }
   if (j.jobType === 'docling' && j.progress) {
     const cur = j.progress.currentChunk
     const total = j.progress.totalPages
@@ -109,6 +114,8 @@ export function SetupFlowClient({
   initialCustomDocumentLinks,
   linkLibrary,
   initialDocuments,
+  duoConfigured = false,
+  duoDefaultEnabled = false,
 }: {
   systemId: string
   systemName: string
@@ -120,6 +127,8 @@ export function SetupFlowClient({
   initialCustomDocumentLinks: CustomDocumentLink[]
   linkLibrary: LinkLibraryEntry[]
   initialDocuments: LinkedDocument[]
+  duoConfigured?: boolean
+  duoDefaultEnabled?: boolean
 }) {
   const router = useRouter()
   const [name, setName] = useState(systemName)
@@ -166,7 +175,9 @@ export function SetupFlowClient({
           jobs.some(
             (j) =>
               j.status === 'done' &&
-              (j.jobType === 'system_identity_parser' || j.jobType === 'knowledge_parser'),
+              (j.jobType === 'system_identity_parser' ||
+                j.jobType === 'knowledge_parser' ||
+                j.jobType === 'duo_native_pdf'),
           )
         ) {
           setAlreadyExtracted(true)
@@ -332,7 +343,39 @@ export function SetupFlowClient({
     }
   }
 
+  async function startDuoExtraction(forceReextract = false) {
+    setExtraction('running')
+    setExtractionError(null)
+    // Start polling extraction-status right away so live Duo stage updates appear
+    // in the progress list while the serverless call executes.
+    pollStatus([])
+    try {
+      const res = await fetch(`/api/manufacturer/systems/${systemId}/duo-extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ manufacturerId, forceReextract }),
+      })
+      const data = await res.json()
+      stopPolling()
+      if (!res.ok) {
+        setExtraction('error')
+        setExtractionError(data.error ?? 'Duo native PDF extraction failed.')
+        return
+      }
+      setAlreadyExtracted(true)
+      setExtraction('done')
+      router.refresh()
+    } catch (err) {
+      stopPolling()
+      setExtraction('error')
+      setExtractionError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   async function startExtraction(forceReextract = false) {
+    if (duoDefaultEnabled) {
+      return startDuoExtraction(forceReextract)
+    }
     setExtraction('starting')
     setExtractionError(null)
     try {
@@ -588,6 +631,21 @@ export function SetupFlowClient({
               >
                 Clean re-extract (Vision + refresh unverified)
               </button>
+              {duoConfigured && !duoDefaultEnabled && (
+                <button
+                  type="button"
+                  onClick={() => startDuoExtraction(true)}
+                  disabled={!canExtract}
+                  title="Beta: Reads the native PDF directly with Gemini 4 + cross-audits every SKU, UOM, description & component with Claude — no Railway/PyMuPDF."
+                  style={{
+                    fontSize: '0.8rem', fontWeight: 700, color: '#065f46',
+                    background: '#ecfdf5', border: '1px solid rgba(5,150,105,0.4)',
+                    borderRadius: 8, padding: '9px 14px', cursor: canExtract ? 'pointer' : 'default',
+                  }}
+                >
+                  Run Duo Native PDF (Gemini + Claude Beta)
+                </button>
+              )}
             </div>
             <div style={{
               marginTop: '0.7rem', padding: '0.6rem 0.75rem', borderRadius: 8,
@@ -636,6 +694,21 @@ export function SetupFlowClient({
               >
                 Clean re-extract (Vision + refresh unverified)
               </button>
+              {duoConfigured && !duoDefaultEnabled && (
+                <button
+                  type="button"
+                  onClick={() => startDuoExtraction(true)}
+                  disabled={!canExtract}
+                  title="Beta: Reads the native PDF directly with Gemini 4 + cross-audits every SKU, UOM, description & component with Claude — no Railway/PyMuPDF."
+                  style={{
+                    fontSize: '0.82rem', fontWeight: 700, color: '#065f46',
+                    background: '#ecfdf5', border: '1px solid rgba(5,150,105,0.4)',
+                    borderRadius: 8, padding: '10px 16px', cursor: canExtract ? 'pointer' : 'default',
+                  }}
+                >
+                  Run Duo Native PDF (Gemini + Claude Beta)
+                </button>
+              )}
             </div>
             <div style={{
               marginTop: '0.7rem', padding: '0.6rem 0.75rem', borderRadius: 8,

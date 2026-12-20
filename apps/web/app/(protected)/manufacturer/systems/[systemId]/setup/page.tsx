@@ -65,6 +65,10 @@ export default async function SystemSetupPage({
       }))
     : []
 
+  const duoConfigured = Boolean(process.env.GEMINI_API_KEY)
+  const duoDefaultEnabled =
+    duoConfigured && process.env.USE_DUO_NATIVE_PDF_EXTRACTOR === '1'
+
   return (
     <StudioShell role="manufacturer" subtitle={`${result.manufacturer.name} · System setup`}>
       <div style={{ marginBottom: '1.2rem' }}>
@@ -90,6 +94,8 @@ export default async function SystemSetupPage({
           initialCustomDocumentLinks={system.custom_document_links ?? []}
           linkLibrary={linkLibrary}
           initialDocuments={initialDocuments}
+          duoConfigured={duoConfigured}
+          duoDefaultEnabled={duoDefaultEnabled}
         />
       </div>
     </StudioShell>
